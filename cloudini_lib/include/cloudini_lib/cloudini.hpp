@@ -49,7 +49,9 @@ enum class CompressionOption : uint8_t {
   // LZ4 compression
   LZ4 = 1,
   // ZSTD compression
-  ZSTD = 2
+  ZSTD = 2,
+  // misa77 level 3 (experimental, only when built with CLOUDINI_WITH_MISA77)
+  MISA77 = 3
 };
 
 const char* ToString(const EncodingOptions& opt);

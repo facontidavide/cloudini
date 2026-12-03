@@ -157,6 +157,8 @@ const char* ToString(const CompressionOption& opt) {
       return "LZ4";
     case CompressionOption::ZSTD:
       return "ZSTD";
+    case CompressionOption::MISA77:
+      return "MISA77";
     default:
       return "UNKNOWN";
   }
@@ -215,9 +217,11 @@ CompressionOption CompressionOptionFromString(std::string_view str) {
     return CompressionOption::LZ4;
   } else if (str == "ZSTD") {
     return CompressionOption::ZSTD;
+  } else if (str == "MISA77") {
+    return CompressionOption::MISA77;
   } else {
     int val = std::stoi(std::string(str));
-    if (val >= static_cast<int>(CompressionOption::NONE) && val <= static_cast<int>(CompressionOption::ZSTD)) {
+    if (val >= static_cast<int>(CompressionOption::NONE) && val <= static_cast<int>(CompressionOption::MISA77)) {
       return static_cast<CompressionOption>(val);
     }
   }

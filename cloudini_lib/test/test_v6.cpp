@@ -31,6 +31,15 @@
 #include "cloudini_lib/cloudini.hpp"
 #include "codec_common.hpp"
 
+// Every stage-2 compression option this build supports
+static const std::vector<Cloudini::CompressionOption> kAllCompressions = {
+    Cloudini::CompressionOption::NONE, Cloudini::CompressionOption::LZ4, Cloudini::CompressionOption::ZSTD,
+#ifdef CLOUDINI_HAS_MISA77
+    Cloudini::CompressionOption::MISA77,
+#endif
+};
+
+
 using namespace Cloudini;
 
 namespace {
@@ -177,7 +186,7 @@ TEST(V6, OrganizedScanRoundTripAndSmaller) {
   std::mt19937 rng(1);
   const uint32_t width = 1024, height = 64;
   const auto points = organizedScan(width, height, rng);
-  for (auto compression : {CompressionOption::NONE, CompressionOption::LZ4, CompressionOption::ZSTD}) {
+  for (auto compression : kAllCompressions) {
     const auto fields = ousterFields(0.001f);
     const auto v5_info = makeInfo(fields, width, height, sizeof(OusterPoint), 5, compression);
     const auto v6_info = makeInfo(fields, width, height, sizeof(OusterPoint), 6, compression);
@@ -950,7 +959,7 @@ TEST(V6, MutatedPayloadsNeverCrash) {
   size_t decoded_ok = 0, rejected = 0;
   for (const auto& c : cases) {
     for (uint8_t version : {uint8_t(4), uint8_t(5), uint8_t(6)}) {
-      for (auto compression : {CompressionOption::NONE, CompressionOption::LZ4, CompressionOption::ZSTD}) {
+      for (auto compression : kAllCompressions) {
         const auto info = makeInfo(fields, c.width, c.height, sizeof(OusterPoint), version, compression);
         const auto original = encode(info, c.points->data(), c.points->size() * sizeof(OusterPoint));
         ConstBufferView header_view(original.data(), original.size());

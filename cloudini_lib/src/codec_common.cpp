@@ -25,9 +25,19 @@
 #include "lz4.h"
 #include "zstd.h"
 
+#ifdef CLOUDINI_HAS_MISA77
+#include <misa77/misa77.h>
+#endif
+
 namespace Cloudini::detail {
 
 bool g_block_decoders = true;
+
+#ifdef CLOUDINI_HAS_MISA77
+namespace {
+constexpr int kMisa77Level = 3;
+}
+#endif
 
 namespace {
 
@@ -332,6 +342,10 @@ size_t CompressBound(CompressionOption compression, size_t input_size) {
       return static_cast<size_t>(LZ4_compressBound(static_cast<int>(input_size)));
     case CompressionOption::ZSTD:
       return ZSTD_compressBound(input_size);
+#ifdef CLOUDINI_HAS_MISA77
+    case CompressionOption::MISA77:
+      return misa77::compress_bound(input_size, misa77::config(kMisa77Level));
+#endif
     default:
       throw std::runtime_error("Unsupported compression option in CompressBound");
   }
@@ -416,6 +430,17 @@ uint32_t CompressChunk(
       chunk_size = static_cast<uint32_t>(cs);
     } break;
 
+#ifdef CLOUDINI_HAS_MISA77
+    case CompressionOption::MISA77: {
+      const uint64_t cs =
+          misa77::compress(input.data(), input.size(), output.data(), output.size(), misa77::config(kMisa77Level));
+      if (cs == 0 || cs > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("misa77 compression failed");
+      }
+      chunk_size = static_cast<uint32_t>(cs);
+    } break;
+#endif
+
     default:
       throw std::runtime_error("Unsupported compression option");
   }
@@ -428,14 +453,14 @@ ConstBufferView DecompressChunk(
     CompressionOption compression, ConstBufferView chunk_data, std::vector<uint8_t>& large_buffer,
     size_t max_decompressed_size) {
   // A chunk of kPointsPerChunk points fits the buffer of the thread, unless its points are very large.
-  auto buffer = [&]() -> uint8_t* {
-    if (max_decompressed_size <= kThreadScratchBytes) {
+  auto buffer = [&](size_t capacity) -> uint8_t* {
+    if (capacity <= kThreadScratchBytes) {
       thread_local ScratchArray<uint8_t> thread_buffer;
-      thread_buffer.ensure(max_decompressed_size);
+      thread_buffer.ensure(capacity);
       return thread_buffer.data();
     }
-    if (large_buffer.size() < max_decompressed_size) {
-      large_buffer.resize(max_decompressed_size);
+    if (large_buffer.size() < capacity) {
+      large_buffer.resize(capacity);
     }
     return large_buffer.data();
   };
@@ -448,7 +473,7 @@ ConstBufferView DecompressChunk(
           max_decompressed_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
         throw std::runtime_error("Chunk size too large for LZ4");
       }
-      uint8_t* const decompressed = buffer();
+      uint8_t* const decompressed = buffer(max_decompressed_size);
       const int decompressed_size = LZ4_decompress_safe(
           reinterpret_cast<const char*>(chunk_data.data()), reinterpret_cast<char*>(decompressed),
           static_cast<int>(chunk_data.size()), static_cast<int>(max_decompressed_size));
@@ -459,7 +484,7 @@ ConstBufferView DecompressChunk(
     }
 
     case CompressionOption::ZSTD: {
-      uint8_t* const decompressed = buffer();
+      uint8_t* const decompressed = buffer(max_decompressed_size);
       const size_t decompressed_size =
           ZSTD_decompressDCtx(threadDCtx(), decompressed, max_decompressed_size, chunk_data.data(), chunk_data.size());
       if (ZSTD_isError(decompressed_size)) {
@@ -467,6 +492,26 @@ ConstBufferView DecompressChunk(
       }
       return ConstBufferView(decompressed, decompressed_size);
     }
+
+#ifdef CLOUDINI_HAS_MISA77
+    case CompressionOption::MISA77: {
+      if (chunk_data.size() < 8 || misa77::decompressed_size(chunk_data.data()) > max_decompressed_size) {
+        throw std::runtime_error("misa77 decompression failed: invalid chunk");
+      }
+      // the decoder writes past the end of the output (wild copies): it needs a larger buffer
+      const size_t capacity = misa77::decompressed_buffer_bound(max_decompressed_size);
+      uint8_t* const decompressed = buffer(capacity);
+      const uint64_t decompressed_size =
+          misa77::decompress(chunk_data.data(), chunk_data.size(), decompressed, capacity);
+      if (decompressed_size == 0 && misa77::decompressed_size(chunk_data.data()) != 0) {
+        throw std::runtime_error("misa77 decompression failed");
+      }
+      return ConstBufferView(decompressed, decompressed_size);
+    }
+#endif
+
+    default:
+      break;
   }
 
   throw std::runtime_error("Unsupported compression option");

@@ -36,6 +36,15 @@
 #include "cloudini_lib/field_decoder.hpp"
 #include "cloudini_lib/field_encoder.hpp"
 
+// Every stage-2 compression option this build supports
+static const std::vector<Cloudini::CompressionOption> kAllCompressions = {
+    Cloudini::CompressionOption::NONE, Cloudini::CompressionOption::LZ4, Cloudini::CompressionOption::ZSTD,
+#ifdef CLOUDINI_HAS_MISA77
+    Cloudini::CompressionOption::MISA77,
+#endif
+};
+
+
 TEST(FieldEncoders, IntField) {
   const size_t kNumpoints = 100;
   std::vector<uint32_t> input_data(kNumpoints);
@@ -637,7 +646,7 @@ TEST(FieldEncoders, PointcloudLossless_ExpandingStage1_SingleChunk) {
   }
   const ConstBufferView in_view(reinterpret_cast<const uint8_t*>(input.data()), input.size() * sizeof(Point));
 
-  for (const auto compression : {CompressionOption::NONE, CompressionOption::LZ4, CompressionOption::ZSTD}) {
+  for (const auto compression : kAllCompressions) {
     EncodingInfo info;
     info.width = kNumpoints;
     info.height = 1;
@@ -1077,7 +1086,7 @@ TEST(FieldEncoders, EncodeToVectorMatchesPreallocatedBuffer) {
     info.fields.push_back({std::string(1, "xyzi"[k]), static_cast<uint32_t>(4 * k), FieldType::FLOAT32, 0.001f});
   }
   const ConstBufferView in(reinterpret_cast<const uint8_t*>(cloud.data()), cloud.size() * sizeof(float));
-  for (auto compression : {CompressionOption::NONE, CompressionOption::LZ4, CompressionOption::ZSTD}) {
+  for (auto compression : kAllCompressions) {
     info.compression_opt = compression;
     PointcloudEncoder encoder(info);
     std::vector<uint8_t> as_vector;
@@ -1197,7 +1206,7 @@ TEST(FieldEncoders, PointcloudV5_MixedFieldsRoundTripWithStage2) {
   const ConstBufferView in(reinterpret_cast<const uint8_t*>(input.data()), input.size() * sizeof(Point));
 
   std::vector<uint8_t> reference;
-  for (auto compression : {CompressionOption::NONE, CompressionOption::LZ4, CompressionOption::ZSTD}) {
+  for (auto compression : kAllCompressions) {
     for (bool threads : {false, true}) {
       info.compression_opt = compression;
       info.use_threads = threads;

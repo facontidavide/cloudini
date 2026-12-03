@@ -34,6 +34,7 @@ option(CLOUDINI_BUILD_TOOLS "Build Tools" ${CLOUDINI_IS_TOP_LEVEL})
 option(CLOUDINI_FORCE_VENDORED_DEPS "Force vendored dependencies" ON)
 option(CLOUDINI_WITH_PCL "Build the tests, tools and benchmarks of the (header-only) PCL conversions when PCL is found" ${CLOUDINI_IS_TOP_LEVEL})
 option(CLOUDINI_INSTALL "Generate install rules" ${CLOUDINI_IS_TOP_LEVEL})
+option(CLOUDINI_WITH_MISA77 "Experimental: misa77 as stage-2 compression option (CompressionOption::MISA77)" OFF)
 option(CLOUDINI_WASM_SIMD "WebAssembly: use WASM SIMD (the SSE4.1 code paths, translated by Emscripten)" ON)
 
 # Every target, including LZ4 and ZSTD. Engines without WASM SIMD (Safari before 16.4) cannot load the module:
@@ -71,6 +72,17 @@ find_or_download_zstd(${CLOUDINI_FORCE_VENDORED_DEPS})
 
 include(cmake/find_or_download_lz4.cmake)
 find_or_download_lz4(${CLOUDINI_FORCE_VENDORED_DEPS})
+
+if(CLOUDINI_WITH_MISA77)
+  # https://github.com/welcome-to-the-sunny-side/misa77 (MIT), 0.9.0
+  CPMAddPackage(
+    NAME misa77
+    GITHUB_REPOSITORY welcome-to-the-sunny-side/misa77
+    GIT_TAG d4ffea5b0647dda7db7da037c7ab99daab46d7d5
+    OPTIONS "MISA77_BUILD_CLI OFF"
+    EXCLUDE_FROM_ALL YES
+  )
+endif()
 
 ##################################################################################
 
@@ -181,6 +193,10 @@ target_link_libraries(cloudini_lib
   PUBLIC
     Threads::Threads
 )
+if(CLOUDINI_WITH_MISA77)
+  target_link_libraries(cloudini_lib PRIVATE $<BUILD_INTERFACE:misa77::misa77>)
+  target_compile_definitions(cloudini_lib PUBLIC CLOUDINI_HAS_MISA77=1)
+endif()
 
 if(NOT EMSCRIPTEN)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|i686")
