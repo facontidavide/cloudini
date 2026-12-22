@@ -105,7 +105,32 @@ void CloudiniSubscriberPCL::messageCallback(std::shared_ptr<rclcpp::SerializedMe
 
     // STEP 4: Decode directly to PCL format
     // pc_info.data contains the compressed cloudini data
-    PCLPointCloudDecode(pc_info.data, *pcl_cloud);
+    if (pc_info.data.empty() && (pc_info.width == 0 || pc_info.height == 0)) {
+      // An empty cloud has no payload, not even the Cloudini header (see convertPointCloud2ToCompressedCloud)
+      pcl_cloud->width = pc_info.width;
+      pcl_cloud->height = pc_info.height;
+      pcl_cloud->point_step = pc_info.point_step;
+      pcl_cloud->row_step = pc_info.width * pc_info.point_step;
+      pcl_cloud->is_bigendian = false;
+      pcl_cloud->data.clear();
+      pcl_cloud->fields.clear();
+      for (const auto& field : pc_info.fields) {
+        pcl::PCLPointField pcl_field;
+        pcl_field.name = field.name;
+        pcl_field.offset = field.offset;
+        pcl_field.datatype = static_cast<uint8_t>(field.type);
+        pcl_field.count = 1;
+        pcl_cloud->fields.push_back(pcl_field);
+      }
+    } else {
+      PCLPointCloudDecode(pc_info.data, *pcl_cloud);
+    }
+    // The payload has neither the ROS header nor is_dense: take them from the message.
+    // PCL stamps are in microseconds, as in pcl_conversions::toPCL.
+    pcl_cloud->header.stamp = static_cast<uint64_t>(pc_info.ros_header.stamp_sec) * 1000000ULL +
+                              static_cast<uint64_t>(pc_info.ros_header.stamp_nsec) / 1000ULL;
+    pcl_cloud->header.frame_id = pc_info.ros_header.frame_id;
+    pcl_cloud->is_dense = pc_info.is_dense;
 
     // STEP 5: Invoke user callback with the decoded PCL cloud
     user_callback_(pcl_cloud);
