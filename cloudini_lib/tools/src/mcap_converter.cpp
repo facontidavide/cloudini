@@ -130,6 +130,24 @@ void McapConverter::duplicateSchemasAndChannels(
       throw std::runtime_error("Error copying MCAP metadata: " + status.message);
     }
   }
+
+  // copy the attachments too
+  for (const auto& [attachment_name, attachment_index] : reader_->attachmentIndexes()) {
+    mcap::Record mcap_record;
+    auto status = mcap::McapReader::ReadRecord(*data_source_, attachment_index.offset, &mcap_record);
+    if (!status.ok()) {
+      throw std::runtime_error("Error reading MCAP attachment record: " + status.message);
+    }
+    mcap::Attachment mcap_attachment;
+    status = mcap::McapReader::ParseAttachment(mcap_record, &mcap_attachment);
+    if (!status.ok()) {
+      throw std::runtime_error("Error parsing MCAP attachment record: " + status.message);
+    }
+    status = writer.write(mcap_attachment);
+    if (!status.ok()) {
+      throw std::runtime_error("Error copying MCAP attachment: " + status.message);
+    }
+  }
 }
 
 mcap::Compression toMcapCompression(Cloudini::CompressionOption compression) {
