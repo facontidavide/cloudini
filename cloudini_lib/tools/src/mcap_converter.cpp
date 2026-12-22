@@ -152,11 +152,22 @@ void McapConverter::findOtherFormats() {
   other_format_channels_.clear();
   other_format_topics_.clear();
 
+  // The search below would read the whole file for a channel without messages. The counts are optional: an empty
+  // map means that they are not available.
+  const auto& statistics = reader_->statistics();
+  const auto is_unused = [&statistics](mcap::ChannelId channel_id) {
+    if (!statistics || statistics->channelMessageCounts.empty()) {
+      return false;
+    }
+    const auto it = statistics->channelMessageCounts.find(channel_id);
+    return it == statistics->channelMessageCounts.end() || it->second == 0;
+  };
+
   std::set<mcap::ChannelId> pending;
   std::set<std::string, std::less<>> pending_topics;
   for (const auto& [channel_id, channel_ptr] : reader_->channels()) {
     const auto schema_ptr = reader_->schema(channel_ptr->schemaId);
-    if (schema_ptr && schema_ptr->name == compressed_schema_name) {
+    if (schema_ptr && schema_ptr->name == compressed_schema_name && !is_unused(channel_id)) {
       pending.insert(channel_id);
       pending_topics.insert(channel_ptr->topic);
     }
