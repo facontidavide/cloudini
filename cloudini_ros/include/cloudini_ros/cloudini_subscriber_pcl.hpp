@@ -22,6 +22,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <rclcpp/generic_subscription.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp/serialization.hpp>
@@ -66,7 +67,7 @@ class CloudiniSubscriberPCL {
       const rclcpp::QoS& qos_profile = rclcpp::QoS(10));
 
   /**
-   * @brief Destructor - cleans up object pool
+   * @brief Destructor. Clouds received by the callback remain valid.
    */
   ~CloudiniSubscriberPCL();
 
@@ -111,9 +112,12 @@ class CloudiniSubscriberPCL {
   rclcpp::Node* node_;
 
   // Object pool for PCL clouds (avoids repeated allocations)
-  std::deque<pcl::PCLPointCloud2*> cloud_pool_;
-
-  std::mutex pool_mutex_;
+  struct CloudPool {
+    std::mutex mutex;
+    std::deque<std::unique_ptr<pcl::PCLPointCloud2>> clouds;
+  };
+  // Shared with the deleters of the clouds, which can outlive this object
+  std::shared_ptr<CloudPool> cloud_pool_ = std::make_shared<CloudPool>();
 
   // Maximum pool size to prevent unbounded growth
   static constexpr size_t MAX_POOL_SIZE = 4;

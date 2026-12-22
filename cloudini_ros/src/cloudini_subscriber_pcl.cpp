@@ -19,6 +19,7 @@
 #include <cloudini_lib/cloudini.hpp>
 #include <cloudini_lib/pcl_conversion.hpp>
 #include <cloudini_lib/ros_msg_utils.hpp>
+#include <utility>
 
 namespace cloudini_ros {
 
@@ -52,43 +53,39 @@ CloudiniSubscriberPCL::CloudiniSubscriberPCL(
   RCLCPP_INFO(node_->get_logger(), "CloudiniSubscriberPCL created for topic: %s", topic_name.c_str());
 }
 
-CloudiniSubscriberPCL::~CloudiniSubscriberPCL() {
-  // Clean up all objects in the pool
-  std::lock_guard<std::mutex> lock(pool_mutex_);
-  for (auto* ptr : cloud_pool_) {
-    delete ptr;
-  }
-  cloud_pool_.clear();
-}
+CloudiniSubscriberPCL::~CloudiniSubscriberPCL() = default;
 
 std::string CloudiniSubscriberPCL::getTopicName() const {
   return subscription_->get_topic_name();
 }
 
 pcl::PCLPointCloud2::Ptr CloudiniSubscriberPCL::acquireCloudFromPool() {
-  pcl::PCLPointCloud2* raw_ptr = nullptr;
+  std::unique_ptr<pcl::PCLPointCloud2> cloud;
 
   // Try to get from pool
-  std::lock_guard<std::mutex> lock(pool_mutex_);
-  if (!cloud_pool_.empty()) {
-    raw_ptr = cloud_pool_.back();
-    cloud_pool_.pop_back();
-  } else {
+  {
+    std::lock_guard<std::mutex> lock(cloud_pool_->mutex);
+    if (!cloud_pool_->clouds.empty()) {
+      cloud = std::move(cloud_pool_->clouds.back());
+      cloud_pool_->clouds.pop_back();
+    }
+  }
+  if (!cloud) {
     // Pool is empty, allocate new
-    raw_ptr = new pcl::PCLPointCloud2();
+    cloud = std::make_unique<pcl::PCLPointCloud2>();
   }
 
-  // Create shared_ptr with custom deleter that returns to pool
-  return pcl::PCLPointCloud2::Ptr(raw_ptr, [this](pcl::PCLPointCloud2* ptr) {
-    std::lock_guard<std::mutex> lock(pool_mutex_);
+  // Create shared_ptr with custom deleter that returns to pool. The deleter shares the ownership of the pool:
+  // the user can keep a cloud longer than this subscriber.
+  return pcl::PCLPointCloud2::Ptr(cloud.release(), [pool = cloud_pool_](pcl::PCLPointCloud2* ptr) {
+    std::unique_ptr<pcl::PCLPointCloud2> returned(ptr);
+    std::lock_guard<std::mutex> lock(pool->mutex);
     // Return to pool if not full, otherwise delete
-    if (cloud_pool_.size() < MAX_POOL_SIZE) {
+    if (pool->clouds.size() < MAX_POOL_SIZE) {
       // Clear the data but keep allocated memory for reuse
-      ptr->data.clear();
-      ptr->fields.clear();
-      cloud_pool_.push_back(ptr);
-    } else {
-      delete ptr;
+      returned->data.clear();
+      returned->fields.clear();
+      pool->clouds.push_back(std::move(returned));
     }
   });
 }

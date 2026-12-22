@@ -450,27 +450,27 @@ CloudiniSubscriberPCL implements an object pool to avoid repeated PCL cloud allo
 
 ```cpp
 pcl::PCLPointCloud2::Ptr CloudiniSubscriberPCL::acquireCloudFromPool() {
-    pcl::PCLPointCloud2* raw_ptr = nullptr;
-
+    std::unique_ptr<pcl::PCLPointCloud2> cloud;
     {
-        std::lock_guard<std::mutex> lock(pool_mutex_);
-        if (!cloud_pool_.empty()) {
-            raw_ptr = cloud_pool_.back();
-            cloud_pool_.pop_back();
-        } else {
-            raw_ptr = new pcl::PCLPointCloud2();
+        std::lock_guard<std::mutex> lock(cloud_pool_->mutex);
+        if (!cloud_pool_->clouds.empty()) {
+            cloud = std::move(cloud_pool_->clouds.back());
+            cloud_pool_->clouds.pop_back();
         }
     }
+    if (!cloud) {
+        cloud = std::make_unique<pcl::PCLPointCloud2>();
+    }
 
-    // Custom deleter returns to pool
-    return pcl::PCLPointCloud2::Ptr(raw_ptr, [this](pcl::PCLPointCloud2* ptr) {
-        std::lock_guard<std::mutex> lock(pool_mutex_);
-        if (cloud_pool_.size() < MAX_POOL_SIZE) {
-            ptr->data.clear();  // Clear but keep capacity
-            ptr->fields.clear();
-            cloud_pool_.push_back(ptr);
-        } else {
-            delete ptr;
+    // Custom deleter returns to pool. It shares the ownership of the pool (not `this`): the user can keep
+    // a cloud longer than the subscriber.
+    return pcl::PCLPointCloud2::Ptr(cloud.release(), [pool = cloud_pool_](pcl::PCLPointCloud2* ptr) {
+        std::unique_ptr<pcl::PCLPointCloud2> returned(ptr);
+        std::lock_guard<std::mutex> lock(pool->mutex);
+        if (pool->clouds.size() < MAX_POOL_SIZE) {
+            returned->data.clear();  // Clear but keep capacity
+            returned->fields.clear();
+            pool->clouds.push_back(std::move(returned));
         }
     });
 }
