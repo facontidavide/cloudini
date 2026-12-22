@@ -106,7 +106,7 @@ def _compressed_msg(cloud: np.ndarray, payload: bytes) -> bytes:
         uint32(len(value) + 1)
         msg.extend(value.encode() + b'\0')
 
-    datatypes = {'i1': 1, 'u1': 2, 'i2': 3, 'u2': 4, 'i4': 5, 'u4': 6, 'f4': 7, 'f8': 8}
+    datatypes = {'i1': 1, 'u1': 2, 'i2': 3, 'u2': 4, 'i4': 5, 'u4': 6, 'f4': 7, 'f8': 8, 'i8': 9, 'u8': 10}
     uint32(0), uint32(0), string('lidar')  # stamp, frame_id
     uint32(1), uint32(cloud.size), uint32(len(cloud.dtype.names))
     for name in cloud.dtype.names:
