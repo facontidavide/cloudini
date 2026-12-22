@@ -70,7 +70,7 @@ class CloudiniEncoder(CloudiniDecoder):
             dt, offset = points.dtype.fields[name][:2]
             field_type = _FIELD_TYPES.get(f"{dt.kind}{dt.itemsize}")
             if field_type is None or dt.shape or dt.byteorder == '>':
-                raise ValueError(f"field '{name}' has type {dt}: use one little-endian (u)int8/16/32 or float32/64 value")
+                raise ValueError(f"field '{name}' has type {dt}: use one little-endian (u)int8/16/32/64 or float32/64 value")
             default = resolution if field_type == 'FLOAT32' and name.lower() not in _PACKED_COLORS else None
             res = field_resolutions.get(name, default)
             yaml += [f"  - name: {name}", f"    offset: {offset}", f"    type: {field_type}",
@@ -98,12 +98,14 @@ def _self_check(wasm_path: str):
     rng = np.random.default_rng(1)
     n = 5000
     cloud = np.zeros(n, dtype=[('x', '<f4'), ('y', '<f4'), ('z', '<f4'), ('intensity', '<f4'),
-                               ('ring', '<u2'), ('timestamp', '<f8')])
+                               ('ring', '<u2'), ('timestamp', '<f8'), ('stamp_ns', '<u8'), ('delta_ns', '<i8')])
     for axis in 'xyz':
         cloud[axis] = rng.uniform(-50, 50, n)
     cloud['intensity'] = rng.integers(0, 255, n)
     cloud['ring'] = np.arange(n) % 32
     cloud['timestamp'] = 1.7e9 + np.arange(n) * 1e-6
+    cloud['stamp_ns'] = 1_700_000_000_000_000_001 + np.arange(n) * 1000
+    cloud['delta_ns'] = -np.arange(n) * 5_000_000_000
 
     encoder = CloudiniEncoder(wasm_path)
     payload = encoder.encode(cloud, resolution=0.001)
@@ -113,9 +115,9 @@ def _self_check(wasm_path: str):
     for axis in 'xyz':  # within resolution / 2, plus the float32 rounding of the decoded value
         tolerance = 0.0005 + np.spacing(np.abs(cloud[axis]).max())
         assert np.abs(decoded[axis].astype(np.float64) - cloud[axis]).max() <= tolerance, axis
-    for exact in ('intensity', 'ring', 'timestamp'):  # integer-valued floats are refined to resolution 1
+    for exact in ('intensity', 'ring', 'timestamp', 'stamp_ns', 'delta_ns'):  # integer-valued floats are refined to resolution 1
         assert np.array_equal(decoded[exact], cloud[exact]), exact
-    large = np.zeros(262144, dtype=cloud.dtype)  # 6.8 MB, as a 128-beam lidar frame: the heap must grow
+    large = np.zeros(262144, dtype=cloud.dtype)  # 11 MB, as a 128-beam lidar frame: the heap must grow
     large['x'] = np.linspace(-80, 80, large.size)
     assert np.array_equal(encoder.decode_data(encoder.encode(large))[0]['ring'], large['ring'])
     try:
