@@ -11,7 +11,7 @@ Successfully implemented a Python decoder for Cloudini-compressed point clouds s
 1. **WASM Integration**: Successfully loaded and executed Cloudini WASM module using wasmtime
 2. **Modular Architecture**: Separated reusable decoder class from MCAP reading logic
 3. **Structured Arrays**: Creates proper numpy structured arrays with named fields
-4. **Performance**: Optimized memory allocation with pre-allocated output buffer (32MB)
+4. **Performance**: Optimized memory allocation with an output buffer reused between messages
 5. **Compression Ratios**: Achieves 1.7x-5.9x depending on point cloud characteristics
 6. **Field Type Mapping**: Automatic conversion from Cloudini types to numpy dtypes
 
@@ -139,7 +139,6 @@ dtype_spec = {
   - Loads WASM module and compiles with wasmtime
   - Configures WASI (inherit stdin/stdout/stderr)
   - Creates stub functions for non-WASI imports
-  - Pre-allocates 32MB output buffer (`self.output_ptr`)
   - Stores references to WASM functions
 
 **Memory Management:**
@@ -219,7 +218,7 @@ dtype_spec = {
 
 ### Optimizations Implemented
 
-1. **Pre-allocated output buffer**: 32MB allocated once at initialization (`self.output_ptr`)
+1. **Reused output buffer**: sized from the header, allocated again only for a larger cloud (`self.output_ptr`)
 2. **Minimal allocations**: Reuses output buffer across all decode calls
 3. **Direct memory access**: Zero-copy reads from WASM memory via `memory.read()`
 4. **Structured arrays**: Efficient field access without data duplication
@@ -228,17 +227,15 @@ dtype_spec = {
 
 1. **CDR parsing simplification**: Extracts data by taking last N bytes instead of full CDR deserialization
 2. **Error messages**: Limited error reporting from WASM (exceptions disabled for Python target)
-3. **Fixed output buffer**: 32MB limit may be insufficient for very large point clouds
-4. **YAML parsing**: Simple line-based parser, not a full YAML library
+3. **YAML parsing**: Simple line-based parser, not a full YAML library
 
 ## Future Improvements
 
 1. **Full CDR parser**: Implement proper CDR deserialization for PointCloud2 DDS messages
-2. **Dynamic output buffer**: Allocate based on actual decompressed size
-3. **Batch processing**: Process multiple messages with single WASM instance
-4. **Async support**: Add async/await support for non-blocking decoding
-5. **Visualization**: Integration with Open3D or similar for point cloud visualization
-6. **Streaming**: Support streaming MCAP files without loading entire file into memory
+2. **Batch processing**: Process multiple messages with single WASM instance
+3. **Async support**: Add async/await support for non-blocking decoding
+4. **Visualization**: Integration with Open3D or similar for point cloud visualization
+5. **Streaming**: Support streaming MCAP files without loading entire file into memory
 
 ## Testing
 
