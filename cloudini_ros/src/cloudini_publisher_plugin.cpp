@@ -16,6 +16,7 @@
 
 #include "cloudini_plugin/cloudini_publisher_plugin.hpp"
 
+#include <exception>
 #include <string>
 
 #include "cloudini_ros/conversion_utils.hpp"
@@ -78,7 +79,9 @@ void CloudiniPublisher::declareParameters(const std::string& base_topic) {
   setParamCallback(param_change_callback);
 }
 
-CloudiniPublisher::TypedEncodeResult CloudiniPublisher::encodeTyped(const sensor_msgs::msg::PointCloud2& raw) const {
+// point_cloud_transport logs the error of the result; an exception would leave publish() and end the process
+CloudiniPublisher::TypedEncodeResult CloudiniPublisher::encodeTyped(const sensor_msgs::msg::PointCloud2& raw) const
+    try {
   auto info = Cloudini::ConvertToEncodingInfo(raw, resolution_);
   info.version = static_cast<uint8_t>(encoding_version_);
   Cloudini::RefineResolutionsToData(info, Cloudini::ConstBufferView(raw.data.data(), raw.data.size()));
@@ -100,6 +103,8 @@ CloudiniPublisher::TypedEncodeResult CloudiniPublisher::encodeTyped(const sensor
   // encode() sizes compressed_data to the bytes it writes
   encoder.encode(Cloudini::ConstBufferView(raw.data.data(), raw.data.size()), result.compressed_data);
   return result;
+} catch (const std::exception& e) {
+  return tl::make_unexpected(std::string(e.what()));
 }
 
 }  // namespace cloudini_point_cloud_transport
