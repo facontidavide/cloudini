@@ -20,6 +20,7 @@
 #include <fstream>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -69,7 +70,14 @@ class McapConverter {
       std::filesystem::path file_out, std::optional<float> default_resolution,
       Cloudini::CompressionOption mcap_writer_compression, bool viz_lossy = false);
 
+  // CompressedPointCloud2 is also the type of the other point_cloud_transport plugins (draco, zlib, zstd):
+  // the topics that Cloudini did not compress are copied without changes, see otherFormatTopics()
   void decodePointClouds(std::filesystem::path file_out, Cloudini::CompressionOption mcap_writer_compression);
+
+  // CompressedPointCloud2 topics that the last decodePointClouds() did not decode
+  const std::set<std::string>& otherFormatTopics() const {
+    return other_format_topics_;
+  }
 
   std::vector<std::pair<std::string, float>> getProfile() const;
 
@@ -81,10 +89,15 @@ class McapConverter {
   std::shared_ptr<mcap::McapReader> reader_;
   TopicsMap topics_;
 
+  // Fills other_format_channels_ and other_format_topics_, from the first cloud of each topic
+  void findOtherFormats();
+
   void duplicateSchemasAndChannels(const mcap::McapReader& reader, mcap::McapWriter& writer, bool encoding);
 
   std::map<uint16_t, uint16_t> old_to_new_schema_id_;
   std::map<uint16_t, uint16_t> old_to_new_channel_id_;
+  std::set<uint16_t> other_format_channels_;
+  std::set<std::string> other_format_topics_;
   std::map<std::string, float> profile_resolutions_;
   uint8_t encoding_version_ = Cloudini::kEncodingVersion;
   bool refine_resolutions_ = true;
