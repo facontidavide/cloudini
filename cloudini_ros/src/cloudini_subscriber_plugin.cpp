@@ -17,6 +17,8 @@
 #include "cloudini_plugin/cloudini_subscriber_plugin.hpp"
 
 #include <exception>
+#include <memory>
+#include <string>
 
 #include "cloudini_lib/cloudini.hpp"
 
@@ -26,8 +28,24 @@ CloudiniSubscriber::CloudiniSubscriber() : decoder_(std::make_shared<Cloudini::P
   // Constructor implementation
 }
 
+// point_cloud_transport logs the error of the result; an exception would leave the subscription callback and
+// end the process
 CloudiniSubscriber::DecodeResult CloudiniSubscriber::decodeTyped(
-    const point_cloud_interfaces::msg::CompressedPointCloud2& msg) const {
+    const point_cloud_interfaces::msg::CompressedPointCloud2& msg) const try {
+  // An empty cloud has no payload, not even the Cloudini header (see convertPointCloud2ToCompressedCloud)
+  if (msg.compressed_data.empty() && (msg.width == 0 || msg.height == 0)) {
+    auto empty = std::make_shared<sensor_msgs::msg::PointCloud2>();
+    empty->header = msg.header;
+    empty->height = msg.height;
+    empty->width = msg.width;
+    empty->fields = msg.fields;
+    empty->is_bigendian = false;
+    empty->point_step = msg.point_step;
+    empty->row_step = msg.row_step;
+    empty->is_dense = msg.is_dense;
+    return empty;
+  }
+
   Cloudini::ConstBufferView input(msg.compressed_data.data(), msg.compressed_data.size());
   auto info = Cloudini::DecodeHeader(input);
 
@@ -76,6 +94,8 @@ CloudiniSubscriber::DecodeResult CloudiniSubscriber::decodeTyped(
   decoder_->decode(info, input, output);
 
   return result;
+} catch (const std::exception& e) {
+  return tl::make_unexpected(std::string(e.what()));
 }
 
 }  // namespace cloudini_point_cloud_transport
