@@ -242,6 +242,8 @@ Return (point_cloud, header)
 - `INT8` → `np.int8`
 - `INT16` → `np.int16`
 - `INT32` → `np.int32`
+- `UINT64` → `np.uint64`
+- `INT64` → `np.int64`
 
 ## Performance
 
