@@ -46,6 +46,12 @@ uint32_t cldn_GetHeaderAsYAMLFromDDS(uintptr_t raw_dds_msg, uint32_t dds_msg_siz
   try {
     cloudini_ros::RosPointCloud2 pc_info = cloudini_ros::getDeserializedPointCloudMessage(
         Cloudini::ConstBufferView(reinterpret_cast<const uint8_t*>(raw_dds_msg), dds_msg_size));
+    // An empty cloud has no payload, not even the Cloudini header (see convertPointCloud2ToCompressedCloud)
+    if (pc_info.data.empty() && (pc_info.width == 0 || pc_info.height == 0)) {
+      const std::string yaml = Cloudini::EncodingInfoToYAML(cloudini_ros::toEncodingInfo(pc_info));
+      std::memcpy(reinterpret_cast<void*>(output_yaml_ptr), yaml.data(), yaml.size());
+      return static_cast<uint32_t>(yaml.size());
+    }
     return cldn_GetHeaderAsYAML(reinterpret_cast<uintptr_t>(pc_info.data.data()), pc_info.data.size(), output_yaml_ptr);
   } catch (const std::exception& e) {
     EM_ASM({ console.error('Exception in cldn_GetHeaderAsYAMLFromDDS:', UTF8ToString($0)); }, e.what());
