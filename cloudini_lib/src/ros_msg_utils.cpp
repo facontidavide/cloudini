@@ -96,6 +96,21 @@ RosPointCloud2 getDeserializedPointCloudMessage(Cloudini::ConstBufferView raw_dd
   return result;
 }
 
+Cloudini::ConstBufferView getContiguousPoints(const RosPointCloud2& pc_info, std::vector<uint8_t>& storage) {
+  const uint64_t row_size = uint64_t{pc_info.width} * pc_info.point_step;
+  const uint64_t row_step = pc_info.row_step;
+  if (row_step <= row_size || row_step * pc_info.height != pc_info.data.size()) {
+    return pc_info.data;
+  }
+  storage.resize(row_size * pc_info.height);
+  if (row_size > 0) {
+    for (size_t row = 0; row < pc_info.height; ++row) {
+      memcpy(storage.data() + row * row_size, pc_info.data.data() + row * row_step, row_size);
+    }
+  }
+  return Cloudini::ConstBufferView(storage.data(), storage.size());
+}
+
 void writePointCloudHeader(nanocdr::Encoder& encoder, const RosPointCloud2& pc_info) {
   //----- write the header -----
   encoder.encode(pc_info.ros_header.stamp_sec);   // header_stamp_sec
@@ -179,8 +194,11 @@ void convertPointCloud2ToCompressedCloud(
   cdr_encoder.encode(static_cast<uint32_t>(0));
   const size_t prev_size = compressed_dds_msg.size();
 
+  std::vector<uint8_t> contiguous_storage;
+  const Cloudini::ConstBufferView cloud_data = getContiguousPoints(pc_info, contiguous_storage);
+
   // special case that can happen: empty point cloud
-  if (pc_info.data.size() == 0) {
+  if (cloud_data.size() == 0) {
     // nothing to compress
     cdr_encoder.encode(pc_info.is_dense);
     cdr_encoder.encode(std::string("cloudini"));  // format
@@ -193,20 +211,20 @@ void convertPointCloud2ToCompressedCloud(
   // The header repeats width and height: if they disagree with the payload, the
   // result cannot be decoded.
   const uint64_t declared_size = uint64_t{pc_info.width} * pc_info.height * pc_info.point_step;
-  if (declared_size != pc_info.data.size()) {
+  if (declared_size != cloud_data.size()) {
     throw std::runtime_error(
         "convertPointCloud2ToCompressedCloud: width*height*point_step is " + std::to_string(declared_size) +
-        " but data has " + std::to_string(pc_info.data.size()) + " bytes");
+        " but data has " + std::to_string(cloud_data.size()) + " bytes");
   }
   // Integer-valued floats (e.g. intensity) coded at resolution 1: smaller and faster, same error bound.
   Cloudini::EncodingInfo encoding_info = requested_info;
   if (refine_resolutions) {
-    Cloudini::RefineResolutionsToData(encoding_info, pc_info.data);
+    Cloudini::RefineResolutionsToData(encoding_info, cloud_data);
   }
 
   // Derive point count from actual data size rather than trusting metadata width*height,
   // which could be maliciously large and cause excessive allocation.
-  const size_t points_count = pc_info.data.size() / encoding_info.point_step;
+  const size_t points_count = cloud_data.size() / encoding_info.point_step;
   const size_t max_compressed_size = Cloudini::MaxCompressedSize(encoding_info, points_count, true);
   // reserve enough memory for the compressed data. we will resize later to the actual size used
   compressed_dds_msg.resize(prev_size + max_compressed_size);
@@ -216,7 +234,7 @@ void convertPointCloud2ToCompressedCloud(
   std::optional<Cloudini::PointcloudEncoder> local_encoder;
   Cloudini::PointcloudEncoder& cloud_encoder =
       encoder_cache ? encoder_cache->get(encoding_info) : local_encoder.emplace(encoding_info);
-  const size_t compressed_size = cloud_encoder.encode(pc_info.data, compressed_data_view, true);
+  const size_t compressed_size = cloud_encoder.encode(cloud_data, compressed_data_view, true);
 
   // we can finally write the actual size of the compressed data
   memcpy(compressed_dds_msg.data() + cloud_size_memory_offset, &compressed_size, sizeof(uint32_t));
@@ -289,7 +307,9 @@ void applyVizLossyPreprocessing(RosPointCloud2& pc_info) {
   const float inv_res = 1.0f / xyz_res;
   const uint32_t xyz_off[3] = {f0.offset, f1.offset, f2.offset};
 
-  const size_t n_in = (pc_info.data.size() == 0) ? 0 : (pc_info.data.size() / pc_info.point_step);
+  std::vector<uint8_t> contiguous_storage;
+  const Cloudini::ConstBufferView cloud_data = getContiguousPoints(pc_info, contiguous_storage);
+  const size_t n_in = cloud_data.size() / pc_info.point_step;
   if (n_in == 0) {
     return;
   }
@@ -315,12 +335,12 @@ void applyVizLossyPreprocessing(RosPointCloud2& pc_info) {
   seen.reserve(n_in);
 
   std::vector<uint8_t> out;
-  out.reserve(pc_info.data.size());
+  out.reserve(cloud_data.size());
 
   // Single pass: NaN-drop + quantize xyz + hash-dedup + copy survivor bytes.
   uint64_t kept = 0;
   for (size_t i = 0; i < n_in; ++i) {
-    const uint8_t* p = pc_info.data.data() + i * pc_info.point_step;
+    const uint8_t* p = cloud_data.data() + i * pc_info.point_step;
     float fx = 0.0f, fy = 0.0f, fz = 0.0f;
     std::memcpy(&fx, p + xyz_off[0], 4);
     std::memcpy(&fy, p + xyz_off[1], 4);
