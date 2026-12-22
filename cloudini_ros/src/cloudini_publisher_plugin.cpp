@@ -107,6 +107,7 @@ CloudiniPublisher::TypedEncodeResult CloudiniPublisher::encodeTyped(const sensor
   result.point_step = raw.point_step;
   result.row_step = raw.width * raw.point_step;
   result.is_dense = raw.is_dense;
+  result.format = "cloudini";
 
   // encode() sizes compressed_data to the bytes it writes
   encoder.encode(cloud_data, result.compressed_data);
