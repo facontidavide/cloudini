@@ -118,6 +118,9 @@ class CloudiniSubscriberPCL {
   };
   // Shared with the deleters of the clouds, which can outlive this object
   std::shared_ptr<CloudPool> cloud_pool_ = std::make_shared<CloudPool>();
+  // Keeps the size that the class had in 1.5.1 (a deque and a mutex were here), so that the ABI does not change.
+  // Remove it at the next ABI break.
+  [[maybe_unused]] char reserved_[sizeof(std::deque<void*>) + sizeof(std::mutex) - sizeof(std::shared_ptr<CloudPool>)];
 
   // Maximum pool size to prevent unbounded growth
   static constexpr size_t MAX_POOL_SIZE = 4;
