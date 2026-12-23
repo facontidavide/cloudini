@@ -31,6 +31,7 @@ EncodingInfo ConvertToEncodingInfo(const sensor_msgs::msg::PointCloud2& msg, flo
   info.encoding_opt = EncodingOptions::LOSSY;
   info.compression_opt = CompressionOption::ZSTD;
 
+  std::vector<uint32_t> counts;
   for (const auto& msg_field : msg.fields) {
     PointField field;
     field.name = msg_field.name;
@@ -38,7 +39,9 @@ EncodingInfo ConvertToEncodingInfo(const sensor_msgs::msg::PointCloud2& msg, flo
     field.type = static_cast<FieldType>(msg_field.datatype);
     field.resolution = defaultFieldResolution(field, resolution);
     info.fields.push_back(field);
+    counts.push_back(msg_field.count);
   }
+  ExpandArrayFields(info.fields, counts, info.point_step);
   return info;
 }
 
@@ -64,13 +67,16 @@ cloudini_ros::RosPointCloud2 ConvertToRosPointCloud2(const sensor_msgs::msg::Poi
   pc_info.is_dense = msg.is_dense;
   pc_info.data = ConstBufferView(msg.data.data(), msg.data.size());
 
+  std::vector<uint32_t> counts;
   for (const auto& msg_field : msg.fields) {
     PointField field;
     field.name = msg_field.name;
     field.offset = msg_field.offset;
     field.type = static_cast<FieldType>(msg_field.datatype);
     pc_info.fields.push_back(field);
+    counts.push_back(msg_field.count);
   }
+  ExpandArrayFields(pc_info.fields, counts, pc_info.point_step);
   return pc_info;
 }
 

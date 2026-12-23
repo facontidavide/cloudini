@@ -199,3 +199,33 @@ TEST(Cloudini, PCL_Int64FieldsRoundTrip) {
   // x, y, z are integers, so they are exact too
   EXPECT_EQ(decoded.data, cloud.data);
 }
+
+TEST(Cloudini, PCL_ArrayFieldsRoundTrip) {
+  pcl::PCLPointCloud2 cloud;
+  cloud.width = 100;
+  cloud.height = 1;
+  cloud.point_step = 33 * sizeof(float);
+  cloud.row_step = cloud.width * cloud.point_step;
+  pcl::PCLPointField field;
+  field.name = "fpfh";
+  field.offset = 0;
+  field.datatype = pcl::PCLPointField::FLOAT32;
+  field.count = 33;
+  cloud.fields.push_back(field);
+  std::vector<float> values(cloud.width * field.count);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<float>(i % 101);  // integers: exact also with a resolution
+  }
+  cloud.data.resize(cloud.row_step);
+  memcpy(cloud.data.data(), values.data(), cloud.data.size());
+
+  std::vector<uint8_t> serialized;
+  PCLPointCloudEncode(cloud, serialized, 0.001);
+  pcl::PCLPointCloud2 decoded;
+  PCLPointCloudDecode(serialized, decoded);
+
+  ASSERT_EQ(decoded.fields.size(), 1u);
+  EXPECT_EQ(decoded.fields[0].name, "fpfh");
+  EXPECT_EQ(decoded.fields[0].count, 33u);
+  EXPECT_EQ(decoded.data, cloud.data);
+}

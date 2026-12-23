@@ -68,6 +68,17 @@ struct PointField {
   }
 };
 
+// Name of the array that contains the field: "desc" for "desc[2]", see ExpandArrayFields(). Other names are
+// returned as they are.
+inline std::string_view arrayFieldName(std::string_view name) {
+  const size_t bracket = name.rfind('[');
+  if (bracket == std::string_view::npos || bracket == 0 || name.back() != ']' || bracket + 2 >= name.size()) {
+    return name;
+  }
+  const std::string_view index = name.substr(bracket + 1, name.size() - bracket - 2);
+  return index.find_first_not_of("0123456789") == std::string_view::npos ? name.substr(0, bracket) : name;
+}
+
 // Returns true if the field name denotes a color packed as integer bits (e.g. "rgb", "rgba").
 // Many ROS drivers store packed RGB(A) as uint32 bits reinterpreted into a FLOAT32 field;
 // such fields must never be quantized (lossy), otherwise the colors are destroyed.
@@ -96,7 +107,7 @@ inline bool isPackedColorField(std::string_view name) {
 // Default resolution to use for a field when the user did not explicitly specify one:
 // FLOAT32 fields get `default_resolution`, except packed colors, which stay lossless.
 inline std::optional<float> defaultFieldResolution(const PointField& field, std::optional<float> default_resolution) {
-  if (field.type == FieldType::FLOAT32 && !isPackedColorField(field.name)) {
+  if (field.type == FieldType::FLOAT32 && !isPackedColorField(arrayFieldName(field.name))) {
     return default_resolution;
   }
   return std::nullopt;

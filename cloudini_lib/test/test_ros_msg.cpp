@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 
 #include "cloudini_lib/cloudini.hpp"
 #include "cloudini_lib/encoding_utils.hpp"
@@ -245,6 +246,114 @@ TEST(Cloudini, RowPaddingIsRemoved) {
     ASSERT_EQ(pc_info.data.size(), expected.size());
     EXPECT_EQ(std::memcmp(pc_info.data.data(), expected.data(), expected.size()), 0) << "padding: " << padding;
   }
+}
+
+// PointField::count > 1: every element must be encoded, and the decoded message must have the same fields
+TEST(Cloudini, ArrayFieldsRoundTrip) {
+  constexpr uint32_t kWidth = 200;
+  constexpr uint32_t kPointStep = 40;
+  struct Field {
+    std::string name;
+    uint32_t offset;
+    FieldType type;
+    uint32_t count;
+  };
+  const std::vector<Field> fields = {
+      {"x", 0, FieldType::FLOAT32, 1},      {"y", 4, FieldType::FLOAT32, 1},    {"z", 8, FieldType::FLOAT32, 1},
+      {"normal", 12, FieldType::FLOAT32, 3}, {"echo", 24, FieldType::UINT16, 4}, {"tag", 32, FieldType::UINT8, 8}};
+
+  std::vector<uint8_t> points(kWidth * kPointStep);
+  for (uint32_t i = 0; i < kWidth; ++i) {
+    uint8_t* point = points.data() + i * kPointStep;
+    const float f = static_cast<float>(i);
+    const float floats[6] = {f, f + 1, f + 2, -f - 1, 2 * f, 7};  // integers: exact also with a resolution
+    std::memcpy(point, floats, sizeof(floats));
+    for (uint32_t k = 0; k < 4; ++k) {
+      const auto value = static_cast<uint16_t>(i * 7 + k * 1000);
+      std::memcpy(point + 24 + 2 * k, &value, sizeof(value));
+    }
+    for (uint32_t k = 0; k < 8; ++k) {
+      point[32 + k] = static_cast<uint8_t>(i + 13 * k);
+    }
+  }
+
+  std::vector<uint8_t> msg;
+  nanocdr::Encoder cdr({}, msg);
+  cdr.encode(int32_t{12});
+  cdr.encode(uint32_t{34});
+  cdr.encode(std::string("lidar"));
+  cdr.encode(uint32_t{1});
+  cdr.encode(kWidth);
+  cdr.encode(static_cast<uint32_t>(fields.size()));
+  for (const auto& field : fields) {
+    cdr.encode(field.name);
+    cdr.encode(field.offset);
+    cdr.encode(static_cast<uint8_t>(field.type));
+    cdr.encode(field.count);
+  }
+  cdr.encode(false);
+  cdr.encode(kPointStep);
+  cdr.encode(kWidth * kPointStep);
+  cdr.encode(static_cast<uint32_t>(points.size()));
+  msg.insert(msg.end(), points.begin(), points.end());
+  cdr.encode(true);
+
+  for (const int version : {4, 5, 6}) {
+    auto pc_info = cloudini_ros::getDeserializedPointCloudMessage(msg);
+    ASSERT_EQ(pc_info.fields.size(), 18u);
+    EXPECT_EQ(pc_info.fields[5].name, "normal[2]");
+    EXPECT_EQ(pc_info.fields[5].offset, 20u);
+    cloudini_ros::applyResolutionProfile({}, pc_info.fields, 0.001f);
+    auto info = cloudini_ros::toEncodingInfo(pc_info);
+    info.version = static_cast<uint8_t>(version);
+
+    std::vector<uint8_t> compressed;
+    std::vector<uint8_t> restored;
+    cloudini_ros::convertPointCloud2ToCompressedCloud(pc_info, info, compressed);
+    cloudini_ros::convertCompressedCloudToPointCloud2(
+        cloudini_ros::getDeserializedPointCloudMessage(compressed), restored);
+    EXPECT_EQ(restored, msg) << "version " << version;
+  }
+
+  // the name of the array in a profile applies to all its elements
+  auto pc_info = cloudini_ros::getDeserializedPointCloudMessage(msg);
+  cloudini_ros::applyResolutionProfile({{"tag", 0.0f}, {"normal", 0.5f}}, pc_info.fields, 0.001f);
+  ASSERT_EQ(pc_info.fields.size(), 10u);
+  EXPECT_EQ(pc_info.fields[2].resolution, 0.001f);
+  EXPECT_EQ(pc_info.fields[3].resolution, 0.5f);
+  EXPECT_EQ(pc_info.fields[5].resolution, 0.5f);
+}
+
+// Some drivers do not fill `count` correctly: these clouds must be encoded as before
+TEST(Cloudini, WrongFieldCountIsIgnored) {
+  const std::vector<PointField> original = {
+      {"x", 0, FieldType::FLOAT32, std::nullopt},
+      {"id", 4, FieldType::UINT16, std::nullopt},
+      {"other", 6, static_cast<FieldType>(42), std::nullopt}};
+  constexpr uint32_t kMax = std::numeric_limits<uint32_t>::max();
+  auto fields = original;
+  ExpandArrayFields(fields, {0, 0, 0}, 8);
+  EXPECT_EQ(fields, original);
+  ExpandArrayFields(fields, {kMax, kMax, kMax}, 8);  // no space: next field, end of the point, unknown type
+  EXPECT_EQ(fields, original);
+  EXPECT_THROW(ExpandArrayFields(fields, {1}, 8), std::runtime_error);
+
+  // a corrupted message must not allocate billions of fields
+  std::vector<PointField> huge = {{"a", 0, FieldType::UINT8, std::nullopt}};
+  EXPECT_THROW(ExpandArrayFields(huge, {kMax}, kMax), std::runtime_error);
+
+  // names that look like elements, but are not
+  std::vector<PointField> names = {
+      {"a", 0, FieldType::UINT8, std::nullopt},
+      {"a[1]", 2, FieldType::UINT8, std::nullopt},
+      {"[1]", 3, FieldType::UINT8, std::nullopt},
+      {"b[]", 4, FieldType::UINT8, std::nullopt}};
+  const auto before = names;
+  EXPECT_EQ(JoinArrayFields(names), std::vector<uint32_t>(4, 1));
+  EXPECT_EQ(names, before);
+  EXPECT_EQ(arrayFieldName("a[12]"), "a");
+  EXPECT_EQ(arrayFieldName("[1]"), "[1]");
+  EXPECT_EQ(arrayFieldName("b[]"), "b[]");
 }
 
 // The encoder itself must refuse a field that does not fit in point_step,

@@ -162,6 +162,22 @@ EncodingInfo EncodingInfoFromYAML(std::string_view yaml);
 size_t MaxCompressedSize(const EncodingInfo& info, size_t points_count, bool include_header = true);
 
 /**
+ * @brief Replaces the fields with more than one element (PointField::count > 1) with one field per element.
+ *
+ * The codec and its header have no array fields. The elements of "desc" are called "desc", "desc[1]", "desc[2]"...
+ * Drivers do not always fill `count` correctly: elements outside the point, or that would overlap the
+ * next field, are ignored.
+ *
+ * @param fields The fields; modified in place.
+ * @param counts The number of elements of each field (0 is the same as 1).
+ * @param point_step The size of a point in bytes.
+ */
+void ExpandArrayFields(std::vector<PointField>& fields, const std::vector<uint32_t>& counts, uint32_t point_step);
+
+/// Opposite of ExpandArrayFields: joins the elements of each array in one field and returns the count of each field.
+std::vector<uint32_t> JoinArrayFields(std::vector<PointField>& fields);
+
+/**
  * @brief Coarsen the resolution of lossy floating point fields to the grid their values actually lie on.
  *
  * A field quantized with resolution `r` whose values are all integers (typical of `intensity` or `ring`
