@@ -47,7 +47,13 @@ int main(int argc, char** argv) {
       ("b,batch", "Process all PCD files in a directory", cxxopts::value<std::string>())  //
       ("v,verbose", "Enable verbose output");
 
-  auto parse_result = options.parse(argc, argv);
+  cxxopts::ParseResult parse_result;
+  try {
+    parse_result = options.parse(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << "Argument error: " << e.what() << std::endl;
+    return 1;
+  }
 
   if (parse_result.count("help")) {
     std::cout << options.help() << std::endl;

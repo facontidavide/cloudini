@@ -108,7 +108,13 @@ int main(int argc, char** argv) {
        "whose values lie on a coarser grid, e.g. an integer-valued intensity, is stored at that coarser "
        "resolution: smaller and faster, with the same error bound.");
 
-  auto parse_result = options.parse(argc, argv);
+  cxxopts::ParseResult parse_result;
+  try {
+    parse_result = options.parse(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << "Argument error: " << e.what() << std::endl;
+    return 1;
+  }
 
   if (parse_result.count("help")) {
     std::cout << options.help() << std::endl;
