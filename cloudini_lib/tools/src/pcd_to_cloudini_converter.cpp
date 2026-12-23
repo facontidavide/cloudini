@@ -109,6 +109,37 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  // As PCLPointCloudEncode, with the options of the command line
+  auto encode_pcd = [&](const std::filesystem::path& input_file, std::vector<uint8_t>& serialized_cloud) {
+    pcl::PCLPointCloud2 cloud;
+    if (pcl::io::loadPCDFile(input_file.string(), cloud) == -1) {
+      throw std::runtime_error("Failed to load the PCD file");
+    }
+    Cloudini::EncodingInfo info = Cloudini::ConvertToEncodingInfo(cloud, resolution_xyz);
+    info.encoding_opt = encoding_opt;
+    info.compression_opt = compression_opt;
+
+    std::ifstream pcd_stream(input_file);
+    const auto pcd_types = Cloudini::ReadEncodingInfoFromPCD(pcd_stream);
+    for (auto& field : info.fields) {
+      if (field.type == Cloudini::FieldType::UNKNOWN) {  // a type that this version of PCL does not have
+        field.type = pcd_types.at(field.name);
+      }
+      if (encoding_opt != Cloudini::EncodingOptions::LOSSY) {
+        field.resolution = std::nullopt;
+      } else if (field.name == "intensity" && field.type == Cloudini::FieldType::FLOAT32) {
+        field.resolution = std::nullopt;
+        if (resolution_intensity > 0.0) {  // as resolution_xyz: 0 is lossless
+          field.resolution = static_cast<float>(resolution_intensity);
+        }
+      }
+    }
+    const Cloudini::ConstBufferView data_view(cloud.data.data(), cloud.data.size());
+    Cloudini::RefineResolutionsToData(info, data_view);
+    Cloudini::PointcloudEncoder encoder(info);
+    encoder.encode(data_view, serialized_cloud);
+  };
+
   // Helper function to convert a single PCD file
   auto convert_file = [&](const std::filesystem::path& input_file, const std::filesystem::path& output_file) -> bool {
     if (!std::filesystem::exists(input_file)) {
@@ -131,7 +162,7 @@ int main(int argc, char** argv) {
     try {
       // Encode the point cloud
       std::vector<uint8_t> serialized_cloud;
-      const size_t encoded_size = Cloudini::PCLPointCloudEncode(input_file, serialized_cloud, resolution_xyz);
+      encode_pcd(input_file, serialized_cloud);
       // Write to output file
       std::ofstream output_stream(output_file, std::ios::binary);
       if (!output_stream) {
