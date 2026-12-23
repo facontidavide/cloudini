@@ -13,6 +13,7 @@ Licensed under the Apache License, Version 2.0
 
 from __future__ import annotations
 
+import struct
 import sys
 
 import numpy as np
@@ -70,7 +71,7 @@ class CloudiniEncoder(CloudiniDecoder):
             dt, offset = points.dtype.fields[name][:2]
             field_type = _FIELD_TYPES.get(f"{dt.kind}{dt.itemsize}")
             if field_type is None or dt.shape or dt.byteorder == '>':
-                raise ValueError(f"field '{name}' has type {dt}: use one little-endian (u)int8/16/32 or float32/64 value")
+                raise ValueError(f"field '{name}' has type {dt}: use one little-endian (u)int8/16/32/64 or float32/64 value")
             default = resolution if field_type == 'FLOAT32' and name.lower() not in _PACKED_COLORS else None
             res = field_resolutions.get(name, default)
             yaml += [f"  - name: {name}", f"    offset: {offset}", f"    type: {field_type}",
@@ -94,16 +95,43 @@ class CloudiniEncoder(CloudiniDecoder):
                 self.deallocate(ptr)
 
 
+def _compressed_msg(cloud: np.ndarray, payload: bytes) -> bytes:
+    """A CompressedPointCloud2 DDS message (little-endian CDR) for the self-check."""
+    msg = bytearray(b'\0\1\0\0')
+
+    def uint32(value):
+        msg.extend(b'\0' * (-len(msg) % 4) + struct.pack('<I', value))
+
+    def string(value):
+        uint32(len(value) + 1)
+        msg.extend(value.encode() + b'\0')
+
+    datatypes = {'i1': 1, 'u1': 2, 'i2': 3, 'u2': 4, 'i4': 5, 'u4': 6, 'f4': 7, 'f8': 8, 'i8': 9, 'u8': 10}
+    uint32(0), uint32(0), string('lidar')  # stamp, frame_id
+    uint32(1), uint32(cloud.size), uint32(len(cloud.dtype.names))
+    for name in cloud.dtype.names:
+        dt, offset = cloud.dtype.fields[name][:2]
+        string(name), uint32(offset), msg.append(datatypes[dt.str[1:]]), uint32(1)
+    msg.append(0)  # is_bigendian
+    uint32(cloud.dtype.itemsize), uint32(cloud.nbytes), uint32(len(payload))
+    msg.extend(payload)
+    msg.append(1)  # is_dense
+    string('cloudini')
+    return bytes(msg)
+
+
 def _self_check(wasm_path: str):
     rng = np.random.default_rng(1)
     n = 5000
     cloud = np.zeros(n, dtype=[('x', '<f4'), ('y', '<f4'), ('z', '<f4'), ('intensity', '<f4'),
-                               ('ring', '<u2'), ('timestamp', '<f8')])
+                               ('ring', '<u2'), ('timestamp', '<f8'), ('stamp_ns', '<u8'), ('delta_ns', '<i8')])
     for axis in 'xyz':
         cloud[axis] = rng.uniform(-50, 50, n)
     cloud['intensity'] = rng.integers(0, 255, n)
     cloud['ring'] = np.arange(n) % 32
     cloud['timestamp'] = 1.7e9 + np.arange(n) * 1e-6
+    cloud['stamp_ns'] = 1_700_000_000_000_000_001 + np.arange(n) * 1000
+    cloud['delta_ns'] = -np.arange(n) * 5_000_000_000
 
     encoder = CloudiniEncoder(wasm_path)
     payload = encoder.encode(cloud, resolution=0.001)
@@ -113,9 +141,9 @@ def _self_check(wasm_path: str):
     for axis in 'xyz':  # within resolution / 2, plus the float32 rounding of the decoded value
         tolerance = 0.0005 + np.spacing(np.abs(cloud[axis]).max())
         assert np.abs(decoded[axis].astype(np.float64) - cloud[axis]).max() <= tolerance, axis
-    for exact in ('intensity', 'ring', 'timestamp'):  # integer-valued floats are refined to resolution 1
+    for exact in ('intensity', 'ring', 'timestamp', 'stamp_ns', 'delta_ns'):  # integer-valued floats are refined to resolution 1
         assert np.array_equal(decoded[exact], cloud[exact]), exact
-    large = np.zeros(262144, dtype=cloud.dtype)  # 6.8 MB, as a 128-beam lidar frame: the heap must grow
+    large = np.zeros(262144, dtype=cloud.dtype)  # 11 MB, as a 128-beam lidar frame: the heap must grow
     large['x'] = np.linspace(-80, 80, large.size)
     assert np.array_equal(encoder.decode_data(encoder.encode(large))[0]['ring'], large['ring'])
     try:
@@ -123,6 +151,10 @@ def _self_check(wasm_path: str):
         raise AssertionError("garbage decoded")
     except RuntimeError:
         pass
+    for sent in (cloud[:100], large, cloud[:0]):  # the output buffer grows; an empty cloud
+        sent_payload = encoder.encode(sent) if sent.size else b''  # as the C++ library: an empty cloud has none
+        received = encoder.decode_message(_compressed_msg(sent, sent_payload))[0]
+        assert received.dtype == cloud.dtype and np.array_equal(received['ring'], sent['ring'])
     organized = cloud.reshape(50, 100)
     assert encoder.decode_data(encoder.encode(organized))[0].shape == (n,)  # decoder returns the points, unshaped
     print(f"self-check passed: {cloud.nbytes} bytes -> {len(payload)} bytes ({len(payload) / cloud.nbytes:.1%})")

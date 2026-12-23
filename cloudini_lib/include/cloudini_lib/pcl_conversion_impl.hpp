@@ -48,8 +48,7 @@ inline std::map<std::string, FieldType> ReadEncodingInfoFromPCD(std::istream& st
   std::vector<std::string> fields_size;
   std::vector<std::string> fields_type;
 
-  do {
-    std::getline(stream, line);
+  while (std::getline(stream, line)) {
     line = line.substr(0, line.find('#'));   // Remove comments
     line = line.substr(0, line.find('\r'));  // Remove carriage return if present
     line = line.substr(0, line.find('\n'));  // Remove newline if present
@@ -68,7 +67,7 @@ inline std::map<std::string, FieldType> ReadEncodingInfoFromPCD(std::istream& st
     } else if (line_key == "DATA") {
       break;
     }
-  } while (!line.empty());
+  }
 
   const size_t num_fields = fields_name.size();
 
@@ -82,7 +81,7 @@ inline std::map<std::string, FieldType> ReadEncodingInfoFromPCD(std::istream& st
     const std::string name = std::string(fields_name[i]);
     const int bytes = std::stoi(std::string(fields_size[i]));
     FieldType type = FieldType::UNKNOWN;
-    if (fields_type[i] == "F" && bytes == 4) {
+    if (fields_type[i] == "F") {
       if (bytes == 4) {
         type = FieldType::FLOAT32;
       } else if (bytes == 8) {
@@ -95,6 +94,8 @@ inline std::map<std::string, FieldType> ReadEncodingInfoFromPCD(std::istream& st
         type = FieldType::INT16;
       } else if (bytes == 4) {
         type = FieldType::INT32;
+      } else if (bytes == 8) {
+        type = FieldType::INT64;
       }
     } else if (fields_type[i] == "U") {
       if (bytes == 1) {
@@ -167,6 +168,13 @@ inline EncodingInfo ConvertToEncodingInfo(const pcl::PCLPointCloud2& cloud, doub
         break;
       case pcl::PCLPointField::UINT32:
         point_field.type = FieldType::UINT32;
+        break;
+      // PCLPointField::INT64 and UINT64 have the same values, but older PCL versions do not define them
+      case static_cast<uint8_t>(FieldType::INT64):
+        point_field.type = FieldType::INT64;
+        break;
+      case static_cast<uint8_t>(FieldType::UINT64):
+        point_field.type = FieldType::UINT64;
         break;
       default:
         point_field.type = FieldType::UNKNOWN;

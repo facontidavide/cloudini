@@ -19,6 +19,7 @@
 #include <cloudini_lib/cloudini.hpp>
 #include <cloudini_lib/pcl_conversion.hpp>
 #include <cloudini_lib/ros_msg_utils.hpp>
+#include <utility>
 
 namespace cloudini_ros {
 
@@ -52,43 +53,39 @@ CloudiniSubscriberPCL::CloudiniSubscriberPCL(
   RCLCPP_INFO(node_->get_logger(), "CloudiniSubscriberPCL created for topic: %s", topic_name.c_str());
 }
 
-CloudiniSubscriberPCL::~CloudiniSubscriberPCL() {
-  // Clean up all objects in the pool
-  std::lock_guard<std::mutex> lock(pool_mutex_);
-  for (auto* ptr : cloud_pool_) {
-    delete ptr;
-  }
-  cloud_pool_.clear();
-}
+CloudiniSubscriberPCL::~CloudiniSubscriberPCL() = default;
 
 std::string CloudiniSubscriberPCL::getTopicName() const {
   return subscription_->get_topic_name();
 }
 
 pcl::PCLPointCloud2::Ptr CloudiniSubscriberPCL::acquireCloudFromPool() {
-  pcl::PCLPointCloud2* raw_ptr = nullptr;
+  std::unique_ptr<pcl::PCLPointCloud2> cloud;
 
   // Try to get from pool
-  std::lock_guard<std::mutex> lock(pool_mutex_);
-  if (!cloud_pool_.empty()) {
-    raw_ptr = cloud_pool_.back();
-    cloud_pool_.pop_back();
-  } else {
+  {
+    std::lock_guard<std::mutex> lock(cloud_pool_->mutex);
+    if (!cloud_pool_->clouds.empty()) {
+      cloud = std::move(cloud_pool_->clouds.back());
+      cloud_pool_->clouds.pop_back();
+    }
+  }
+  if (!cloud) {
     // Pool is empty, allocate new
-    raw_ptr = new pcl::PCLPointCloud2();
+    cloud = std::make_unique<pcl::PCLPointCloud2>();
   }
 
-  // Create shared_ptr with custom deleter that returns to pool
-  return pcl::PCLPointCloud2::Ptr(raw_ptr, [this](pcl::PCLPointCloud2* ptr) {
-    std::lock_guard<std::mutex> lock(pool_mutex_);
+  // Create shared_ptr with custom deleter that returns to pool. The deleter shares the ownership of the pool:
+  // the user can keep a cloud longer than this subscriber.
+  return pcl::PCLPointCloud2::Ptr(cloud.release(), [pool = cloud_pool_](pcl::PCLPointCloud2* ptr) {
+    std::unique_ptr<pcl::PCLPointCloud2> returned(ptr);
+    std::lock_guard<std::mutex> lock(pool->mutex);
     // Return to pool if not full, otherwise delete
-    if (cloud_pool_.size() < MAX_POOL_SIZE) {
+    if (pool->clouds.size() < MAX_POOL_SIZE) {
       // Clear the data but keep allocated memory for reuse
-      ptr->data.clear();
-      ptr->fields.clear();
-      cloud_pool_.push_back(ptr);
-    } else {
-      delete ptr;
+      returned->data.clear();
+      returned->fields.clear();
+      pool->clouds.push_back(std::move(returned));
     }
   });
 }
@@ -108,7 +105,32 @@ void CloudiniSubscriberPCL::messageCallback(std::shared_ptr<rclcpp::SerializedMe
 
     // STEP 4: Decode directly to PCL format
     // pc_info.data contains the compressed cloudini data
-    PCLPointCloudDecode(pc_info.data, *pcl_cloud);
+    if (pc_info.data.empty() && (pc_info.width == 0 || pc_info.height == 0)) {
+      // An empty cloud has no payload, not even the Cloudini header (see convertPointCloud2ToCompressedCloud)
+      pcl_cloud->width = pc_info.width;
+      pcl_cloud->height = pc_info.height;
+      pcl_cloud->point_step = pc_info.point_step;
+      pcl_cloud->row_step = pc_info.width * pc_info.point_step;
+      pcl_cloud->is_bigendian = false;
+      pcl_cloud->data.clear();
+      pcl_cloud->fields.clear();
+      for (const auto& field : pc_info.fields) {
+        pcl::PCLPointField pcl_field;
+        pcl_field.name = field.name;
+        pcl_field.offset = field.offset;
+        pcl_field.datatype = static_cast<uint8_t>(field.type);
+        pcl_field.count = 1;
+        pcl_cloud->fields.push_back(pcl_field);
+      }
+    } else {
+      PCLPointCloudDecode(pc_info.data, *pcl_cloud);
+    }
+    // The payload has neither the ROS header nor is_dense: take them from the message.
+    // PCL stamps are in microseconds, as in pcl_conversions::toPCL.
+    pcl_cloud->header.stamp = static_cast<uint64_t>(pc_info.ros_header.stamp_sec) * 1000000ULL +
+                              static_cast<uint64_t>(pc_info.ros_header.stamp_nsec) / 1000ULL;
+    pcl_cloud->header.frame_id = pc_info.ros_header.frame_id;
+    pcl_cloud->is_dense = pc_info.is_dense;
 
     // STEP 5: Invoke user callback with the decoded PCL cloud
     user_callback_(pcl_cloud);

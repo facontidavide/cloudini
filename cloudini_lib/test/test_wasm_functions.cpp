@@ -21,9 +21,11 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "cloudini_lib/cloudini.hpp"
+#include "cloudini_lib/ros_msg_utils.hpp"
 #include "cloudini_lib/wasm_functions.h"
 
 namespace {
@@ -85,4 +87,28 @@ TEST(WasmFunctions, AHeaderThatDoesNotParseGivesZero) {
   EXPECT_EQ(cldn_GetDataInfo(address(blob.data()), 3, address(info.data())), 0u);
   EXPECT_EQ(info, (std::array<uint32_t, 4>{7, 7, 7, 7}));  // left untouched
   EXPECT_EQ(cldn_GetDecodedDataSize(address(blob.data()), 3), 0u);
+}
+
+// The DDS message of an empty cloud has no payload, so the header comes from the fields of the message.
+TEST(WasmFunctions, HeaderOfAnEmptyCloudFromDDS) {
+  cloudini_ros::RosPointCloud2 cloud;
+  cloud.height = 1;
+  cloud.point_step = 12;
+  cloud.fields = {
+      {"x", 0, Cloudini::FieldType::FLOAT32, std::nullopt}, {"stamp", 4, Cloudini::FieldType::UINT64, std::nullopt}};
+  std::vector<uint8_t> msg;
+  cloudini_ros::convertPointCloud2ToCompressedCloud(cloud, cloudini_ros::toEncodingInfo(cloud), msg);
+
+  std::string yaml(4096, '\0');
+  yaml.resize(
+      cldn_GetHeaderAsYAMLFromDDS(address(msg.data()), static_cast<uint32_t>(msg.size()), address(yaml.data())));
+  ASSERT_FALSE(yaml.empty());
+  const auto info = Cloudini::EncodingInfoFromYAML(yaml);
+  EXPECT_EQ(info.width, 0u);
+  EXPECT_EQ(info.height, 1u);
+  EXPECT_EQ(info.point_step, 12u);
+  ASSERT_EQ(info.fields.size(), 2u);
+  EXPECT_EQ(info.fields[1].name, "stamp");
+  EXPECT_EQ(info.fields[1].offset, 4u);
+  EXPECT_EQ(info.fields[1].type, Cloudini::FieldType::UINT64);
 }

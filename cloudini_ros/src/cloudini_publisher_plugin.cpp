@@ -16,7 +16,9 @@
 
 #include "cloudini_plugin/cloudini_publisher_plugin.hpp"
 
+#include <exception>
 #include <string>
+#include <vector>
 
 #include "cloudini_ros/conversion_utils.hpp"
 
@@ -78,10 +80,19 @@ void CloudiniPublisher::declareParameters(const std::string& base_topic) {
   setParamCallback(param_change_callback);
 }
 
-CloudiniPublisher::TypedEncodeResult CloudiniPublisher::encodeTyped(const sensor_msgs::msg::PointCloud2& raw) const {
+// point_cloud_transport logs the error of the result; an exception would leave publish() and end the process
+CloudiniPublisher::TypedEncodeResult CloudiniPublisher::encodeTyped(const sensor_msgs::msg::PointCloud2& raw) const
+    try {
   auto info = Cloudini::ConvertToEncodingInfo(raw, resolution_);
   info.version = static_cast<uint8_t>(encoding_version_);
-  Cloudini::RefineResolutionsToData(info, Cloudini::ConstBufferView(raw.data.data(), raw.data.size()));
+  // the encoder takes contiguous points: remove the padding of the rows, if any
+  std::vector<uint8_t> contiguous_storage;
+  const auto cloud_data = cloudini_ros::getContiguousPoints(Cloudini::ConvertToRosPointCloud2(raw), contiguous_storage);
+  // The header repeats width and height: if they disagree with the data, the result cannot be decoded.
+  if (cloud_data.size() != uint64_t{raw.width} * raw.height * raw.point_step) {
+    return tl::make_unexpected(std::string("the size of data does not match width, height and point_step"));
+  }
+  Cloudini::RefineResolutionsToData(info, cloud_data);
   std::lock_guard<std::mutex> lock(encoder_mutex_);
   Cloudini::PointcloudEncoder& encoder = encoder_cache_.get(info);
 
@@ -94,12 +105,15 @@ CloudiniPublisher::TypedEncodeResult CloudiniPublisher::encodeTyped(const sensor
   result.fields = raw.fields;
   result.is_bigendian = false;
   result.point_step = raw.point_step;
-  result.row_step = raw.row_step;
+  result.row_step = raw.width * raw.point_step;
   result.is_dense = raw.is_dense;
+  result.format = "cloudini";
 
   // encode() sizes compressed_data to the bytes it writes
-  encoder.encode(Cloudini::ConstBufferView(raw.data.data(), raw.data.size()), result.compressed_data);
+  encoder.encode(cloud_data, result.compressed_data);
   return result;
+} catch (const std::exception& e) {
+  return tl::make_unexpected(std::string(e.what()));
 }
 
 }  // namespace cloudini_point_cloud_transport
