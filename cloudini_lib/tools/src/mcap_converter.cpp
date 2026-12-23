@@ -16,6 +16,7 @@
 
 #include "mcap_converter.hpp"
 
+#include <cmath>
 #include <iterator>
 #include <set>
 #include <stdexcept>
@@ -400,6 +401,9 @@ std::map<std::string, float> ParseResolutionProfile(const std::string& profile_o
         resolution = std::stof(resolution_str);
       } catch (const std::invalid_argument&) {
         throw std::runtime_error("Invalid profile (failed conversion to float): " + profile);
+      }
+      if (!std::isfinite(resolution) || resolution < 0.0f) {
+        throw std::runtime_error("Invalid profile (the resolution must be a positive number): " + profile);
       }
     }
     if (field_str == "xyz") {

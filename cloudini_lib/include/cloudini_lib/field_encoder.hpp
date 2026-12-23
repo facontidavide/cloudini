@@ -17,6 +17,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <stdexcept>
 
 #include "cloudini_lib/encoding_utils.hpp"
@@ -153,7 +154,7 @@ class FieldEncoderFloat_Lossy : public FieldEncoder {
  public:
   FieldEncoderFloat_Lossy(size_t field_offset, FloatType resolution)
       : offset_(field_offset), multiplier_(1.0 / resolution) {
-    if (resolution <= 0.0) {
+    if (!std::isfinite(resolution) || resolution <= 0.0) {
       throw std::runtime_error("FieldEncoder(Float/Lossy) requires a resolution with value > 0.0");
     }
   }

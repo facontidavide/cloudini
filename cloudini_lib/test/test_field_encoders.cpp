@@ -1617,3 +1617,28 @@ TEST(FieldEncoders, SingleFieldBulkMatchesPerPoint) {
     }
   }
 }
+
+// A cloud encoded with these resolutions could not be decoded: the encoder must refuse them, whoever the caller is
+TEST(FieldEncoders, InvalidResolutionIsRejected) {
+  using namespace Cloudini;
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  for (const float resolution : {0.0f, -0.001f, std::numeric_limits<float>::quiet_NaN(), kInf}) {
+    for (const uint8_t version : {4, 5, 6}) {
+      for (const uint32_t num_fields : {1u, 3u}) {
+        EncodingInfo info;
+        for (uint32_t i = 0; i < num_fields; ++i) {
+          info.fields.push_back({std::string(1, static_cast<char>('x' + i)), i * 4, FieldType::FLOAT32, resolution});
+        }
+        info.width = 10;
+        info.height = 1;
+        info.point_step = num_fields * 4;
+        info.version = version;
+        const std::vector<uint8_t> points(info.width * info.point_step, 0);
+        std::vector<uint8_t> encoded;
+        EXPECT_THROW(
+            PointcloudEncoder(info).encode(ConstBufferView(points.data(), points.size()), encoded), std::runtime_error)
+            << "resolution " << resolution << ", version " << int(version) << ", fields " << num_fields;
+      }
+    }
+  }
+}
