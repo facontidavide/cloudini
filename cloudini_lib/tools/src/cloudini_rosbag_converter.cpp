@@ -218,8 +218,8 @@ int main(int argc, char** argv) {
     mcap_file = mcap_files[0];
   } else if (input_file.extension() == ".mcap") {
     mcap_file = input_file;
-    // Check for sibling metadata.yaml
-    auto meta = input_file.parent_path() / "metadata.yaml";
+    // Check for sibling metadata.yaml. Absolute: the parent of a filename without directory is empty
+    auto meta = std::filesystem::absolute(input_file).parent_path() / "metadata.yaml";
     if (std::filesystem::exists(meta)) {
       input_metadata = meta;
     }
