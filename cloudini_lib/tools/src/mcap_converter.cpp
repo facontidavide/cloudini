@@ -169,6 +169,7 @@ void McapConverter::duplicateSchemasAndChannels(
 void McapConverter::findOtherFormats() {
   other_format_channels_.clear();
   other_format_topics_.clear();
+  decoded_topics_.clear();
 
   // The search below would read the whole file for a channel without messages. The counts are optional: an empty
   // map means that they are not available.
@@ -212,6 +213,8 @@ void McapConverter::findOtherFormats() {
     if (pc_info.data.size() < magic_size || memcmp(pc_info.data.data(), Cloudini::kMagicHeader, magic_size) != 0) {
       other_format_channels_.insert(msg.channel->id);
       other_format_topics_.insert(msg.channel->topic);
+    } else {
+      decoded_topics_.insert(msg.channel->topic);
     }
     pending.erase(msg.channel->id);
     if (pending.empty()) {

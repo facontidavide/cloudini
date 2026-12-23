@@ -138,6 +138,7 @@ inline EncodingInfo ConvertToEncodingInfo(const pcl::PCLPointCloud2& cloud, doub
   info.height = cloud.height;
   info.point_step = cloud.point_step;
 
+  std::vector<uint32_t> counts;
   for (size_t i = 0; i < cloud.fields.size(); ++i) {
     const pcl::PCLPointField& field = cloud.fields[i];
     PointField point_field;
@@ -188,7 +189,9 @@ inline EncodingInfo ConvertToEncodingInfo(const pcl::PCLPointCloud2& cloud, doub
     }
 
     info.fields.push_back(point_field);
+    counts.push_back(field.count);
   }
+  ExpandArrayFields(info.fields, counts, info.point_step);
   return info;
 }
 
@@ -254,6 +257,21 @@ inline size_t PCLPointCloudEncode(
   return encoder.encode(data_view, serialized_cloud);
 }
 
+// The elements of an array are joined in one field, see JoinArrayFields
+inline std::vector<pcl::PCLPointField> ConvertToPCLFields(std::vector<PointField> fields) {
+  const auto counts = JoinArrayFields(fields);
+  std::vector<pcl::PCLPointField> pcl_fields;
+  for (size_t i = 0; i < fields.size(); ++i) {
+    pcl::PCLPointField pcl_field;
+    pcl_field.name = fields[i].name;
+    pcl_field.offset = fields[i].offset;
+    pcl_field.datatype = static_cast<uint8_t>(fields[i].type);
+    pcl_field.count = counts[i];
+    pcl_fields.push_back(pcl_field);
+  }
+  return pcl_fields;
+}
+
 inline void PCLPointCloudDecode(ConstBufferView serialized_data, pcl::PCLPointCloud2& cloud) {
   // decode the header
   EncodingInfo header_info = DecodeHeader(serialized_data);
@@ -270,15 +288,7 @@ inline void PCLPointCloudDecode(ConstBufferView serialized_data, pcl::PCLPointCl
   cloud.data.resize(cloud.width * cloud.height * cloud.point_step);
 
   // Convert fields
-  cloud.fields.clear();
-  for (const auto& field : header_info.fields) {
-    pcl::PCLPointField pcl_field;
-    pcl_field.name = field.name;
-    pcl_field.offset = field.offset;
-    pcl_field.datatype = static_cast<uint8_t>(field.type);
-    pcl_field.count = 1;
-    cloud.fields.push_back(pcl_field);
-  }
+  cloud.fields = ConvertToPCLFields(header_info.fields);
 
   // decode the data
   BufferView output_view(cloud.data.data(), cloud.data.size());

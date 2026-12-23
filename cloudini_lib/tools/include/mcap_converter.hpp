@@ -79,6 +79,11 @@ class McapConverter {
     return other_format_topics_;
   }
 
+  // Topics with clouds that the last decodePointClouds() decoded
+  const std::set<std::string>& decodedTopics() const {
+    return decoded_topics_;
+  }
+
   std::vector<std::pair<std::string, float>> getProfile() const;
 
   void printStatistics() const;
@@ -89,7 +94,7 @@ class McapConverter {
   std::shared_ptr<mcap::McapReader> reader_;
   TopicsMap topics_;
 
-  // Fills other_format_channels_ and other_format_topics_, from the first cloud of each topic
+  // Fills other_format_channels_, other_format_topics_ and decoded_topics_, from the first cloud of each topic
   void findOtherFormats();
 
   void duplicateSchemasAndChannels(const mcap::McapReader& reader, mcap::McapWriter& writer, bool encoding);
@@ -98,6 +103,7 @@ class McapConverter {
   std::map<uint16_t, uint16_t> old_to_new_channel_id_;
   std::set<uint16_t> other_format_channels_;
   std::set<std::string> other_format_topics_;
+  std::set<std::string> decoded_topics_;
   std::map<std::string, float> profile_resolutions_;
   uint8_t encoding_version_ = Cloudini::kEncodingVersion;
   bool refine_resolutions_ = true;

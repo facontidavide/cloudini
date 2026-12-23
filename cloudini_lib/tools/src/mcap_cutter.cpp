@@ -155,7 +155,13 @@ int main(int argc, char** argv) {
       "o,output", "Output MCAP file", cxxopts::value<std::string>())(
       "n,max-messages", "Maximum messages per channel", cxxopts::value<int>()->default_value("1000"));
 
-  auto parse_result = options.parse(argc, argv);
+  cxxopts::ParseResult parse_result;
+  try {
+    parse_result = options.parse(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << "Argument error: " << e.what() << std::endl;
+    return 1;
+  }
 
   if (parse_result.count("help")) {
     std::cout << options.help() << std::endl;
@@ -188,6 +194,13 @@ int main(int argc, char** argv) {
 
   if (std::filesystem::path(output_filename).extension() != ".mcap") {
     output_filename += ".mcap";
+  }
+
+  // The input is read while the output is written: with the same file, the clouds would be lost
+  std::error_code same_file_error;  // set when a file does not exist
+  if (std::filesystem::equivalent(input_file, output_filename, same_file_error)) {
+    std::cerr << "Error: the output is the same file as the input: " << output_filename << std::endl;
+    return 1;
   }
 
   int max_messages = parse_result["max-messages"].as<int>();

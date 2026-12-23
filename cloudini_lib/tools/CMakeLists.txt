@@ -73,6 +73,25 @@ target_link_libraries(mcap_codec_benchmark
     cxxopts::cxxopts
 )
 
+if(BUILD_TESTING AND CLOUDINI_IS_TOP_LEVEL)
+  find_package(GTest REQUIRED)
+  add_executable(test_rosbag_converter ../test/test_rosbag_converter.cpp)
+  target_compile_definitions(test_rosbag_converter
+    PRIVATE CONVERTER_PATH="$<TARGET_FILE:cloudini_rosbag_converter>")
+  target_link_libraries(test_rosbag_converter
+    PRIVATE
+     data_path
+     LZ4::lz4_static
+     zstd::libzstd_static
+     mcap::mcap
+     GTest::gtest
+     GTest::gtest_main
+  )
+  target_compile_features(test_rosbag_converter PRIVATE cxx_std_20)
+  add_dependencies(test_rosbag_converter cloudini_rosbag_converter)
+  add_test(NAME test_rosbag_converter COMMAND test_rosbag_converter)
+endif()
+
 install(TARGETS cloudini_rosbag_converter
         RUNTIME DESTINATION bin)
 

@@ -484,6 +484,68 @@ float refinedResolution(const PointField& field, float resolution, ConstBufferVi
 
 }  // namespace
 
+void ExpandArrayFields(std::vector<PointField>& fields, const std::vector<uint32_t>& counts, uint32_t point_step) {
+  if (fields.size() != counts.size()) {
+    throw std::runtime_error("ExpandArrayFields: fields and counts must have the same size");
+  }
+  if (std::all_of(counts.begin(), counts.end(), [](uint32_t count) { return count <= 1; })) {
+    return;
+  }
+  // The header stores the number of fields as uint16. Checked before adding each element: the counts of a
+  // corrupted message can be huge.
+  constexpr size_t kMaxFields = std::numeric_limits<uint16_t>::max();
+  auto check_size = [](size_t size) {
+    if (size > kMaxFields) {
+      throw std::runtime_error("ExpandArrayFields: too many elements in the fields");
+    }
+  };
+  check_size(fields.size());
+  std::vector<PointField> expanded;
+  for (size_t i = 0; i < fields.size(); ++i) {
+    const PointField& first = fields[i];
+    expanded.push_back(first);
+    const auto element_size = static_cast<uint64_t>(SizeOf(first.type));
+    if (counts[i] <= 1 || element_size == 0) {  // 0: unknown type
+      continue;
+    }
+    uint64_t end = point_step;
+    for (const auto& other : fields) {
+      if (other.offset > first.offset) {
+        end = std::min<uint64_t>(end, other.offset);
+      }
+    }
+    for (uint32_t k = 1; k < counts[i] && first.offset + (k + uint64_t{1}) * element_size <= end; ++k) {
+      PointField element = first;
+      element.name += "[" + std::to_string(k) + "]";
+      element.offset += static_cast<uint32_t>(k * element_size);
+      expanded.push_back(std::move(element));
+      check_size(expanded.size());
+    }
+  }
+  fields = std::move(expanded);
+}
+
+std::vector<uint32_t> JoinArrayFields(std::vector<PointField>& fields) {
+  std::vector<PointField> joined;
+  std::vector<uint32_t> counts;
+  for (auto& field : fields) {
+    if (!joined.empty()) {
+      const PointField& first = joined.back();
+      const uint32_t index = counts.back();
+      if (field.type == first.type &&
+          field.offset == first.offset + uint64_t{index} * static_cast<uint64_t>(SizeOf(first.type)) &&
+          field.name == first.name + "[" + std::to_string(index) + "]") {
+        ++counts.back();
+        continue;
+      }
+    }
+    joined.push_back(std::move(field));
+    counts.push_back(1);
+  }
+  fields = std::move(joined);
+  return counts;
+}
+
 void RefineResolutionsToData(EncodingInfo& info, ConstBufferView cloud_data) {
   if (info.encoding_opt != EncodingOptions::LOSSY || info.point_step == 0) {
     return;

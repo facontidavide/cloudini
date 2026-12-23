@@ -167,6 +167,7 @@ using ResolutionProfile = std::map<std::string, float>;
 /**
  * @brief Apply a resolution profile to the fields in the point cloud.
  * If a field has a resolution of 0, it will be removed.
+ * The name of an array field (count > 1) applies to all its elements.
  *
  * @param profile The resolution profile to apply.
  * @param field The fields to apply the profile to.
@@ -185,7 +186,8 @@ Cloudini::EncodingInfo toEncodingInfo(const RosPointCloud2& pc_info);
 void writePointCloudHeader(nanocdr::Encoder& encoder, const RosPointCloud2& pc_info);
 
 // Extract information from a raw DDS message (sensor_msgs/msg/PointCloud2) or
-// (point_cloud_interfaces/msg/CompressedPointCloud2) into a RosPointCloud2 structure
+// (point_cloud_interfaces/msg/CompressedPointCloud2) into a RosPointCloud2 structure.
+// A field with count > 1 becomes one field per element, see Cloudini::ExpandArrayFields.
 RosPointCloud2 getDeserializedPointCloudMessage(Cloudini::ConstBufferView pc2_dds_msg);
 
 // The points of the cloud without the padding that PointCloud2 allows at the end of each row
