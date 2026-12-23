@@ -241,6 +241,13 @@ int main(int argc, char** argv) {
     }
   }
 
+  // The input is read while the output is written: with the same file, the clouds would be lost
+  std::error_code same_file_error;  // set when a file does not exist
+  if (std::filesystem::equivalent(mcap_file, output_filename, same_file_error)) {
+    std::cerr << "Error: the output is the same file as the input: " << output_filename << std::endl;
+    return 1;
+  }
+
   // Create output directory if it doesn't exist
   auto output_parent = std::filesystem::path(output_filename).parent_path();
   if (!output_parent.empty() && !std::filesystem::exists(output_parent)) {

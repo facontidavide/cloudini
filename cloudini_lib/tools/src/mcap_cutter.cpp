@@ -190,6 +190,13 @@ int main(int argc, char** argv) {
     output_filename += ".mcap";
   }
 
+  // The input is read while the output is written: with the same file, the clouds would be lost
+  std::error_code same_file_error;  // set when a file does not exist
+  if (std::filesystem::equivalent(input_file, output_filename, same_file_error)) {
+    std::cerr << "Error: the output is the same file as the input: " << output_filename << std::endl;
+    return 1;
+  }
+
   int max_messages = parse_result["max-messages"].as<int>();
   if (max_messages <= 0) {
     std::cerr << "Error: max-messages must be positive." << std::endl;
