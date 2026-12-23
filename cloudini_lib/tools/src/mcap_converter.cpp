@@ -28,6 +28,13 @@
 #include <mcap/types.hpp>
 #include <mcap/writer.hpp>
 
+namespace {
+// The reader skips what it cannot read, e.g. a corrupted chunk with all its messages
+void reportReadProblem(const mcap::Status& status) {
+  std::cerr << "Warning: part of the input file cannot be read, its messages are lost: " << status.message << std::endl;
+}
+}  // namespace
+
 McapConverter::TopicsMap McapConverter::open(std::filesystem::path file_in) {
   input_stream_.open(file_in);
   data_source_ = std::make_shared<mcap::FileStreamReader>(input_stream_);
@@ -274,7 +281,7 @@ void McapConverter::encodePointClouds(
   duplicateSchemasAndChannels(*reader_, writer, true);
 
   mcap::ReadMessageOptions reader_options;
-  mcap::ProblemCallback problem = [](const mcap::Status&) {};
+  mcap::ProblemCallback problem = reportReadProblem;
 
   std::vector<uint8_t> compressed_dds_msg;
   // one encoder per channel, reused across its messages
@@ -375,7 +382,7 @@ void McapConverter::decodePointClouds(
   duplicateSchemasAndChannels(*reader_, writer, false);
 
   mcap::ReadMessageOptions reader_options;
-  mcap::ProblemCallback problem = [](const mcap::Status&) {};
+  mcap::ProblemCallback problem = reportReadProblem;
 
   std::vector<uint8_t> decoded_cloud;
   std::vector<uint8_t> decoded_dds_msg;

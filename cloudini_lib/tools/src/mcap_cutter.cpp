@@ -99,7 +99,11 @@ void McapCutter::cut(
 
   // Process messages
   mcap::ReadMessageOptions reader_options;
-  mcap::ProblemCallback problem = [](const mcap::Status&) {};
+  // The reader skips what it cannot read, e.g. a corrupted chunk with all its messages
+  mcap::ProblemCallback problem = [](const mcap::Status& status) {
+    std::cerr << "Warning: part of the input file cannot be read, its messages are lost: " << status.message
+              << std::endl;
+  };
 
   std::unordered_map<mcap::ChannelId, int> message_counts;
   int total_messages_written = 0;
