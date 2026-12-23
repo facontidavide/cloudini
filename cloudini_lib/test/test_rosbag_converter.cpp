@@ -209,6 +209,15 @@ TEST_F(RosbagConverter, BagWithOneFile) {
   ASSERT_TRUE(convert("-c -f " + path("bag/bag_0.mcap") + " -o " + path("out/name")));
   EXPECT_EQ(readFile(dir_ / "out/metadata.yaml"), metadata({"name.mcap"}, kCompressed));
 
+  // a wrong option does not change the output of an earlier run
+  EXPECT_FALSE(convert("-c -y --encoding-version 99 -f " + path("bag")));
+  EXPECT_EQ(list("bag_encoded").size(), 2);
+
+  fs::create_symlink("bag_0.mcap", dir_ / "bag/link.mcap");
+  ASSERT_TRUE(convert("-c -f " + path("bag/link.mcap") + " -o " + path("linked/name.mcap")));
+  EXPECT_EQ(readFile(dir_ / "linked/metadata.yaml"), metadata({"name.mcap"}, kCompressed));
+  fs::remove(dir_ / "bag/link.mcap");
+
   // renamed after the recording: metadata.yaml has the old name
   fs::rename(dir_ / "bag/bag_0.mcap", dir_ / "bag/new.mcap");
   ASSERT_TRUE(convert("-c -f " + path("bag") + " -o " + path("renamed/name.mcap")));
@@ -248,9 +257,11 @@ TEST_F(RosbagConverter, StylesOfTheList) {
   EXPECT_TRUE(convert("-c -f " + path("bag")));
   EXPECT_EQ(list("bag_encoded").size(), 3);
 
-  writeFile(dir_ / "bag/metadata.yaml", header + " [0.mcap, 1.mcap]\n");
-  EXPECT_FALSE(convert("-c -f " + path("bag") + " -o " + path("out")));
-  EXPECT_FALSE(fs::exists(dir_ / "out"));
+  for (const std::string other_style : {" [0.mcap, 1.mcap]\n", "\n  - 0.mcap\n  -\n    1.mcap\n"}) {
+    writeFile(dir_ / "bag/metadata.yaml", header + other_style);
+    EXPECT_FALSE(convert("-c -f " + path("bag") + " -o " + path("out")));
+    EXPECT_FALSE(fs::exists(dir_ / "out"));
+  }
 }
 
 // A bag with metadata.yaml is complete
@@ -262,6 +273,14 @@ TEST_F(RosbagConverter, FailureInTheMiddle) {
   writeMcap(dir_ / "bag/1_split.mcap", messages);
   EXPECT_FALSE(convert("-c -y -f " + path("bag")));
   EXPECT_FALSE(fs::exists(dir_ / "bag_encoded/metadata.yaml"));
+}
+
+TEST_F(RosbagConverter, OutputIsALinkToTheInput) {
+  writeBag(splitNames(2));
+  fs::create_directories(dir_ / "out");
+  fs::create_symlink(dir_ / "bag/1_split.mcap", dir_ / "out/0_split.mcap");
+  EXPECT_FALSE(convert("-c -y -f " + path("bag") + " -o " + path("out")));
+  EXPECT_EQ(readMcap(dir_ / "bag/1_split.mcap").size(), 2);
 }
 
 TEST_F(RosbagConverter, AsksBeforeOverwriting) {

@@ -84,6 +84,9 @@ std::vector<std::string> listedFiles(const std::string& content) {
       continue;
     }
     if (!text.starts_with("- ")) {
+      if (text[0] == '-') {
+        return {};  // an entry in another style
+      }
       break;
     }
     text.erase(0, 2);
@@ -97,7 +100,7 @@ std::vector<std::string> listedFiles(const std::string& content) {
 
 struct BagFiles {
   std::vector<std::filesystem::path> paths;
-  std::string renamed_from;  // the name in metadata.yaml, when the only file of the bag was renamed
+  std::string listed_name;  // the first name in metadata.yaml: the only file of a bag can have another one
 };
 
 // The files that metadata.yaml lists, not the ones in the directory: those can be more (e.g. a filtered copy) or
@@ -108,7 +111,7 @@ BagFiles findBagFiles(const std::filesystem::path& metadata) {
     throw std::runtime_error("Cannot read the list of files (relative_file_paths) of " + metadata.string());
   }
   const auto bag_dir = metadata.parent_path();
-  BagFiles files;
+  BagFiles files{{}, listed_files[0]};
   std::string missing;
   for (const auto& listed_file : listed_files) {
     const std::filesystem::path name = listed_file;
@@ -158,6 +161,7 @@ void generateMetadataYaml(
   // Renamed when complete: a bag with metadata.yaml is a complete bag
   auto temporary = output_metadata;
   temporary += ".tmp";
+  std::filesystem::remove(temporary);  // it could be a link
   std::ofstream out(temporary);
   out << content;
   out.close();
@@ -281,7 +285,7 @@ int main(int argc, char** argv) {
     try {
       const auto bag = findBagFiles(input_metadata);
       mcap_files = bag.paths;
-      listed_name = bag.renamed_from;
+      listed_name = bag.listed_name;
     } catch (const std::exception& e) {
       std::cerr << "Error: " << e.what() << std::endl;
       return 1;
@@ -295,7 +299,7 @@ int main(int argc, char** argv) {
       input_metadata = meta;
       try {
         const auto bag = findBagFiles(meta);
-        listed_name = bag.renamed_from;
+        listed_name = bag.listed_name;
         write_metadata = bag.paths.size() == 1 && std::filesystem::equivalent(bag.paths[0], input_file);
       } catch (const std::exception&) {
         // not an entire bag
@@ -309,9 +313,6 @@ int main(int argc, char** argv) {
   } else {
     std::cerr << "Error: Input must be a .mcap file or a bag directory: " << input_file << std::endl;
     return 1;
-  }
-  if (listed_name.empty()) {
-    listed_name = mcap_files[0].filename().string();
   }
 
   // Determine the output filenames
@@ -366,11 +367,13 @@ int main(int argc, char** argv) {
   }
 
   // The input is read while the output is written: with the same file, the clouds would be lost
-  for (const auto& [mcap_file, output_filename] : files) {
-    std::error_code same_file_error;  // set when a file does not exist
-    if (std::filesystem::equivalent(mcap_file, output_filename, same_file_error)) {
-      std::cerr << "Error: the output is the same file as the input: " << output_filename << std::endl;
-      return 1;
+  for (const auto& mcap_file : mcap_files) {
+    for (const auto& [_, output_filename] : files) {
+      std::error_code same_file_error;  // set when a file does not exist
+      if (std::filesystem::equivalent(mcap_file, output_filename, same_file_error)) {
+        std::cerr << "Error: the output is the same file as the input: " << output_filename << std::endl;
+        return 1;
+      }
     }
   }
 
@@ -460,13 +463,6 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    if (!output_parent.empty()) {
-      std::filesystem::create_directories(output_parent);
-    }
-    if (write_metadata) {
-      std::filesystem::remove(output_metadata);  // of an earlier run: it is written again when all the files are done
-    }
-
     std::set<std::string> other_format_topics;
     std::set<std::string> decoded_topics;
     for (const auto& [mcap_file, output_filename] : files) {
@@ -489,6 +485,16 @@ int main(int argc, char** argv) {
         }
         converter.setEncodingVersion(parse_result["encoding-version"].as<int>());
         converter.setRefineResolutions(parse_result.count("no-refine") == 0);
+      }
+
+      // The options are valid: the output can change
+      if (!output_parent.empty()) {
+        std::filesystem::create_directories(output_parent);
+      }
+      if (write_metadata) {
+        std::filesystem::remove(output_metadata);  // of an earlier run: written again when all the files are done
+      }
+      if (encode) {
         converter.encodePointClouds(output_filename, resolution, mcap_writer_compression, viz_lossy);
       }
       if (decode) {
@@ -516,8 +522,8 @@ int main(int argc, char** argv) {
         }
       }
       generateMetadataYaml(
-          input_metadata, output_metadata, listed_name,
-          files.size() == 1 ? files[0].second.filename().string() : listed_name, encode, other_format_topics);
+          input_metadata, output_metadata, listed_name, files[0].second.filename().string(), encode,
+          other_format_topics);
     }
 
   } catch (const std::exception& e) {
