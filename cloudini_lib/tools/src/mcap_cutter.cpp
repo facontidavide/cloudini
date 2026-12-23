@@ -92,7 +92,9 @@ void McapCutter::cut(
   // Create channels for each topic
   std::map<mcap::ChannelId, mcap::ChannelId> old_to_new_channel_id;
   for (const auto& [old_channel_id, topic_name] : pointcloud_channels) {
-    mcap::Channel new_channel(topic_name, "cdr", pointcloud_schema.id);
+    // The metadata has the QoS of the topic (offered_qos_profiles)
+    const auto& metadata = reader->channel(old_channel_id)->metadata;
+    mcap::Channel new_channel(topic_name, "cdr", pointcloud_schema.id, metadata);
     writer.addChannel(new_channel);
     old_to_new_channel_id[old_channel_id] = new_channel.id;
   }
