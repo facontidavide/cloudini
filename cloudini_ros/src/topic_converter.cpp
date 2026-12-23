@@ -17,6 +17,8 @@
 #include <chrono>
 #include <cloudini_lib/cloudini.hpp>
 #include <cloudini_lib/ros_msg_utils.hpp>
+#include <cmath>
+#include <exception>
 #include <optional>
 #include <rclcpp/generic_publisher.hpp>
 #include <rclcpp/generic_subscription.hpp>
@@ -128,6 +130,11 @@ CloudiniPointcloudConverter::CloudiniPointcloudConverter(const rclcpp::NodeOptio
   // read parameters
   compressing_ = this->get_parameter("compressing").as_bool();
   resolution_ = this->get_parameter("resolution").as_double();
+  // the codec stores it as a float
+  if (!std::isfinite(static_cast<float>(resolution_)) || static_cast<float>(resolution_) <= 0.0F) {
+    RCLCPP_ERROR(this->get_logger(), "resolution must be a positive number (got %f)", resolution_);
+    throw std::runtime_error("Invalid resolution");
+  }
   const int64_t encoding_version = this->get_parameter("encoding_version").as_int();
   if (encoding_version < Cloudini::kMinEncodingVersion || encoding_version > Cloudini::kMaxEncodingVersion) {
     RCLCPP_ERROR(
@@ -202,16 +209,24 @@ void CloudiniPointcloudConverter::callback(std::shared_ptr<rclcpp::SerializedMes
   const auto& input_msg = msg->get_rcl_serialized_message();
   const Cloudini::ConstBufferView raw_dds_msg(input_msg.buffer, input_msg.buffer_length);
 
-  // STEP 2: extract information from the raw DDS message
-  auto pc_info = cloudini_ros::getDeserializedPointCloudMessage(raw_dds_msg);
+  // STEP 2: extract information from the raw DDS message and convert it. A message that cannot be converted
+  // is skipped: an exception leaving this callback would end the process.
+  try {
+    auto pc_info = cloudini_ros::getDeserializedPointCloudMessage(raw_dds_msg);
 
-  if (compressing_) {
-    cloudini_ros::applyResolutionProfile(cloudini_ros::ResolutionProfile{}, pc_info.fields, resolution_);
-    auto encoding_info = cloudini_ros::toEncodingInfo(pc_info);
-    encoding_info.version = encoding_version_;
-    cloudini_ros::convertPointCloud2ToCompressedCloud(pc_info, encoding_info, output_raw_message_, &encoder_cache_);
-  } else {
-    cloudini_ros::convertCompressedCloudToPointCloud2(pc_info, output_raw_message_);
+    if (compressing_) {
+      cloudini_ros::applyResolutionProfile(cloudini_ros::ResolutionProfile{}, pc_info.fields, resolution_);
+      auto encoding_info = cloudini_ros::toEncodingInfo(pc_info);
+      encoding_info.version = encoding_version_;
+      cloudini_ros::convertPointCloud2ToCompressedCloud(pc_info, encoding_info, output_raw_message_, &encoder_cache_);
+    } else {
+      cloudini_ros::convertCompressedCloudToPointCloud2(pc_info, output_raw_message_);
+    }
+  } catch (const std::exception& e) {
+    RCLCPP_ERROR_THROTTLE(
+        this->get_logger(), *this->get_clock(), 5000, "Skipping a message of topic '%s' that cannot be %s: %s",
+        input_topic_.c_str(), compressing_ ? "compressed" : "decompressed", e.what());
+    return;
   }
 
   // STEP 3: publish the output message
