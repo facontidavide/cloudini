@@ -38,8 +38,9 @@ int main(int argc, char** argv) {
        cxxopts::value<std::string>())                                                     //
       ("r,resolution", "Resolution applied to XYZ coordinates (meters)",                  //
        cxxopts::value<double>()->default_value("0.001"))                                  //
-      ("i,intensity-resolution", "Resolution applied to intensity field (if present)",    //
-       cxxopts::value<double>()->default_value("0.001"))                                  //
+      ("i,intensity-resolution",                                                          //
+       "Resolution applied to intensity field (default: the value of --resolution)",      //
+       cxxopts::value<double>())                                                          //
       ("e,encoding", "Encoding option: 'lossy', 'lossless', or 'none'",                   //
        cxxopts::value<std::string>()->default_value("lossy"))                             //
       ("c,compression", "Compression method: 'lz4', 'zstd', or 'none'",                   //
@@ -77,7 +78,8 @@ int main(int argc, char** argv) {
   }
 
   const double resolution_xyz = parse_result["resolution"].as<double>();
-  const double resolution_intensity = parse_result["intensity-resolution"].as<double>();
+  const double resolution_intensity =
+      parse_result.count("intensity-resolution") ? parse_result["intensity-resolution"].as<double>() : resolution_xyz;
   const bool auto_overwrite = parse_result.count("yes") > 0;
   const bool verbose = parse_result.count("verbose") > 0;
 
