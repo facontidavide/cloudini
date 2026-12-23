@@ -1,10 +1,9 @@
 name: macOS Build & Test
 
+# Not on pull requests: GitHub has few macOS arm64 machines, the wait can be hours for a job of one minute.
+# To check a branch: gh workflow run macos-build.yaml --ref <branch>
 on:
   push:
-    branches: [ main ]
-    paths-ignore: ['**.md', '**.svg', '**.png', 'docs/**', 'LICENSE']
-  pull_request:
     branches: [ main ]
     paths-ignore: ['**.md', '**.svg', '**.png', 'docs/**', 'LICENSE']
   workflow_dispatch:
