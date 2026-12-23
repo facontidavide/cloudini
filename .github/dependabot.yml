@@ -9,6 +9,16 @@ updates:
     directory: "/cloudini_foxglove"
     schedule:
       interval: "weekly"
+    groups:
+      react:  # each one requires the matching version of the others
+        patterns: ["react", "react-dom", "@types/react", "@types/react-dom"]
+    ignore:
+      # @foxglove/eslint-plugin 2.1.2 requires eslint 9
+      - dependency-name: "eslint"
+        update-types: ["version-update:semver-major"]
+      # typescript-eslint 8 requires typescript < 6.1, create-foxglove-extension 1.3.2 has an old ts-loader
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "npm"
     directory: "/cloudini_web"
