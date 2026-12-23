@@ -198,6 +198,55 @@ TEST(Cloudini, InconsistentPointCloud2IsRejected) {
   }
 }
 
+// sensor_msgs/PointCloud2 allows padding at the end of each row (row_step > width * point_step).
+TEST(Cloudini, RowPaddingIsRemoved) {
+  constexpr uint32_t kHeight = 4;
+  constexpr uint32_t kWidth = 50;
+  constexpr uint32_t kPointStep = 12;
+
+  // Padding that is, and is not, a multiple of point_step; its bytes are never points.
+  for (const uint32_t padding : {24u, 5u}) {
+    cloudini_ros::RosPointCloud2 pc_info;
+    pc_info.height = kHeight;
+    pc_info.width = kWidth;
+    pc_info.point_step = kPointStep;
+    pc_info.row_step = kWidth * kPointStep + padding;
+    pc_info.fields = {
+        {"x", 0, FieldType::FLOAT32, std::nullopt},
+        {"y", 4, FieldType::FLOAT32, std::nullopt},
+        {"z", 8, FieldType::FLOAT32, std::nullopt}};
+
+    std::vector<uint8_t> padded(pc_info.row_step * kHeight, 0xAB);
+    std::vector<uint8_t> expected(kWidth * kPointStep * kHeight);
+    for (uint32_t row = 0; row < kHeight; ++row) {
+      for (uint32_t col = 0; col < kWidth; ++col) {
+        const float xyz[3] = {static_cast<float>(row), static_cast<float>(col), 0.5f};
+        std::memcpy(padded.data() + row * pc_info.row_step + col * kPointStep, xyz, sizeof(xyz));
+        std::memcpy(expected.data() + (row * kWidth + col) * kPointStep, xyz, sizeof(xyz));
+      }
+    }
+    pc_info.data = ConstBufferView(padded);
+    cloudini_ros::applyResolutionProfile({}, pc_info.fields, 0.001f);
+
+    std::vector<uint8_t> compressed_msg;
+    std::vector<uint8_t> restored_msg;
+    cloudini_ros::convertPointCloud2ToCompressedCloud(pc_info, cloudini_ros::toEncodingInfo(pc_info), compressed_msg);
+    cloudini_ros::convertCompressedCloudToPointCloud2(
+        cloudini_ros::getDeserializedPointCloudMessage(compressed_msg), restored_msg);
+    const auto restored = cloudini_ros::getDeserializedPointCloudMessage(restored_msg);
+
+    EXPECT_EQ(restored.row_step, kWidth * kPointStep);
+    ASSERT_EQ(restored.data.size(), expected.size());
+    EXPECT_EQ(std::memcmp(restored.data.data(), expected.data(), expected.size()), 0) << "padding: " << padding;
+
+    // --viz: every point is distinct, so all of them are kept
+    cloudini_ros::applyVizLossyPreprocessing(pc_info);
+    EXPECT_EQ(pc_info.width, kWidth * kHeight);
+    ASSERT_EQ(pc_info.data.size(), expected.size());
+    EXPECT_EQ(std::memcmp(pc_info.data.data(), expected.data(), expected.size()), 0) << "padding: " << padding;
+  }
+}
+
 // The encoder itself must refuse a field that does not fit in point_step,
 // whoever the caller is (PCL, Python, WASM bindings).
 TEST(Cloudini, EncoderRejectsFieldOutsidePointStep) {

@@ -15,7 +15,8 @@ from wasmtime import Store, Module, Linker, WasiConfig, Func, Engine, Config, Tr
 # Cloudini field types and their numpy dtypes
 NUMPY_TYPES = {
     'INT8': np.int8, 'UINT8': np.uint8, 'INT16': np.int16, 'UINT16': np.uint16,
-    'INT32': np.int32, 'UINT32': np.uint32, 'FLOAT32': np.float32, 'FLOAT64': np.float64,
+    'INT32': np.int32, 'UINT32': np.uint32, 'INT64': np.int64, 'UINT64': np.uint64,
+    'FLOAT32': np.float32, 'FLOAT64': np.float64,
 }
 
 
@@ -134,7 +135,9 @@ class CloudiniDecoder:
         self._stack_get = exports.get('emscripten_stack_get_current')
         self._stack_restore = exports.get('_emscripten_stack_restore')
 
-        self.output_ptr = 0  # 32 MB for decode_message, allocated on its first call
+        # Output buffer of decode_message, reused between calls and grown to the largest cloud decoded
+        self.output_ptr = 0
+        self.output_capacity = 0
 
         print("WASM module loaded successfully!")
 
@@ -192,6 +195,20 @@ class CloudiniDecoder:
         Returns:
             Tuple of (numpy array of point cloud data, header info dict)
         """
+        # Get the header first: the WASM export writes width * height * point_step bytes, without checking the
+        # size of the output buffer
+        try:
+            header_info = self.get_header_info(compressed_msg)
+        except Exception as e:
+            raise RuntimeError(f"Failed to extract header info from compressed message: {e}") from e
+
+        if not header_info or 'width' not in header_info:
+            raise RuntimeError("Header info extraction returned incomplete data (missing 'width')")
+
+        output_size = header_info['width'] * header_info['height'] * header_info['point_step']
+        if output_size == 0:
+            return self.bytes_to_numpy(b'', header_info), header_info
+
         # Allocate memory for input message
         input_ptr = self.allocate(len(compressed_msg))
         if input_ptr == 0:
@@ -201,9 +218,7 @@ class CloudiniDecoder:
             # Write compressed message to WASM memory
             self.write_bytes(input_ptr, compressed_msg)
 
-
-            if not self.output_ptr:
-                self.output_ptr = self.allocate(32 * 1024 * 1024)  # worst case scenario
+            self._reserve_output(output_size)
 
             # Convert compressed message to PointCloud2 message
             actual_size = self._call(self.decode_compressed_msg, input_ptr, len(compressed_msg), self.output_ptr)
@@ -214,16 +229,6 @@ class CloudiniDecoder:
             # Read the decoded PointCloud2 DDS message
             points_msg_data = self.read_bytes(self.output_ptr, actual_size)
 
-            # Get actual header info from the compressed message
-            # This is mandatory - we need correct dimensions to decode properly
-            try:
-                header_info = self.get_header_info(compressed_msg)
-            except Exception as e:
-                raise RuntimeError(f"Failed to extract header info from compressed message: {e}")
-
-            if not header_info or 'width' not in header_info:
-                raise RuntimeError("Header info extraction returned incomplete data (missing 'width')")
-
             # Parse the PointCloud2 message to extract the point cloud data
             # The PointCloud2 message contains the data field with raw point cloud bytes
             point_cloud = self.extract_data_from_pc2_msg(points_msg_data, header_info)
@@ -232,6 +237,18 @@ class CloudiniDecoder:
 
         finally:
             self.deallocate(input_ptr)
+
+    def _reserve_output(self, size: int):
+        """Make the output buffer of decode_message at least `size` bytes."""
+        if size <= self.output_capacity:
+            return
+        if self.output_ptr:
+            self.deallocate(self.output_ptr)
+        self.output_capacity = 0
+        self.output_ptr = self.allocate(size)
+        if self.output_ptr == 0:
+            raise RuntimeError(f"Failed to allocate {size} bytes for the decoded cloud")
+        self.output_capacity = size
 
     @staticmethod
     def _parse_yaml_value(value: str):
@@ -267,7 +284,9 @@ class CloudiniDecoder:
 
     def _read_header(self, export, input_ptr: int, input_size: int) -> dict:
         """Header of the input already in WASM memory, read by `export` as YAML; {} when it fails."""
-        yaml_ptr = self.allocate(input_size + 4096)  # the export does not bound its output: the header is in the input
+        # The export does not bound its output. The header is in the input; for an empty cloud it is made from the
+        # fields of the message, which are up to 4 times longer as YAML.
+        yaml_ptr = self.allocate(input_size + (1 << 20))
         try:
             yaml_size = self._call(export, input_ptr, input_size, yaml_ptr)
             if yaml_size == 0:
@@ -414,8 +433,8 @@ class CloudiniDecoder:
 
                 dtype = np.dtype(dtype_spec)
 
-                # Create structured array
-                points = np.frombuffer(data, dtype=dtype, count=num_points)
+                # Create structured array (frombuffer rejects an empty buffer)
+                points = np.frombuffer(data, dtype=dtype, count=num_points) if num_points else np.empty(0, dtype=dtype)
 
                 print(f"Created structured array with fields: {points.dtype.names}")
                 return points

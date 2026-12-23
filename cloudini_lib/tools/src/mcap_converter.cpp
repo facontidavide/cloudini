@@ -47,6 +47,9 @@ McapConverter::TopicsMap McapConverter::open(std::filesystem::path file_in) {
 
   for (const auto& [channel_id, channel_ptr] : reader_->channels()) {
     const auto& schema_ptr = reader_->schema(channel_ptr->schemaId);
+    if (!schema_ptr) {
+      continue;  // schema id 0: a channel without schema, e.g. JSON messages
+    }
     if (schema_ptr->name == pointcloud_schema_name || schema_ptr->name == compressed_schema_name) {
       topics[channel_ptr->topic] = schema_ptr->name;
     }
@@ -100,7 +103,9 @@ void McapConverter::duplicateSchemasAndChannels(
 
   for (const auto& channel_id : ordered_channels_id) {
     const auto channel_ptr = old_channels.at(channel_id);
-    auto new_schema_id = old_to_new_schema_id_.at(channel_ptr->schemaId);
+    // schema id 0 means that the channel has no schema
+    const mcap::SchemaId new_schema_id =
+        channel_ptr->schemaId == 0 ? 0 : old_to_new_schema_id_.at(channel_ptr->schemaId);
     // Preserve the channel metadata (e.g. ROS2 offered_qos_profiles); the mcap::Channel
     // constructor defaults metadata to empty, which would silently drop the QoS profiles.
     mcap::Channel new_channel(channel_ptr->topic, channel_ptr->messageEncoding, new_schema_id, channel_ptr->metadata);
@@ -123,6 +128,24 @@ void McapConverter::duplicateSchemasAndChannels(
     status = writer.write(mcap_metadata);
     if (!status.ok()) {
       throw std::runtime_error("Error copying MCAP metadata: " + status.message);
+    }
+  }
+
+  // copy the attachments too
+  for (const auto& [attachment_name, attachment_index] : reader_->attachmentIndexes()) {
+    mcap::Record mcap_record;
+    auto status = mcap::McapReader::ReadRecord(*data_source_, attachment_index.offset, &mcap_record);
+    if (!status.ok()) {
+      throw std::runtime_error("Error reading MCAP attachment record: " + status.message);
+    }
+    mcap::Attachment mcap_attachment;
+    status = mcap::McapReader::ParseAttachment(mcap_record, &mcap_attachment);
+    if (!status.ok()) {
+      throw std::runtime_error("Error parsing MCAP attachment record: " + status.message);
+    }
+    status = writer.write(mcap_attachment);
+    if (!status.ok()) {
+      throw std::runtime_error("Error copying MCAP attachment: " + status.message);
     }
   }
 }
@@ -186,7 +209,7 @@ void McapConverter::encodePointClouds(
     mcap::Message new_msg = msg.message;
     new_msg.channelId = old_to_new_channel_id_.at(msg.channel->id);
     // default case (not a point cloud)
-    if (msg.schema->name != pointcloud_schema_name) {
+    if (!msg.schema || msg.schema->name != pointcloud_schema_name) {
       auto status = writer.write(new_msg);
       if (!status.ok()) {
         throw std::runtime_error("Error writing message to MCAP file: " + status.message);
@@ -285,7 +308,7 @@ void McapConverter::decodePointClouds(
     mcap::Message new_msg = msg.message;
     new_msg.channelId = old_to_new_channel_id_.at(msg.channel->id);
     // default case (not a point cloud)
-    if (msg.schema->name != compressed_schema_name) {
+    if (!msg.schema || msg.schema->name != compressed_schema_name) {
       auto status = writer.write(new_msg);
       if (!status.ok()) {
         throw std::runtime_error("Error writing message to MCAP file: " + status.message);
