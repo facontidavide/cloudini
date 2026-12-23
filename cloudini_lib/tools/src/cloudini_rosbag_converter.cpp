@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <vector>
 
 #include "cloudini_lib/cloudini.hpp"
@@ -35,9 +36,33 @@ void replaceAll(std::string& str, const std::string& from, const std::string& to
   }
 }
 
+// Replaces the type of the topics of metadata.yaml, except the topics in `unchanged_topics`. The name of a
+// topic comes before its type.
+void replaceTopicTypes(
+    std::string& content, const std::string& old_type, const std::string& new_type,
+    const std::set<std::string>& unchanged_topics) {
+  const std::string from = "type: " + old_type;
+  const std::string to = "type: " + new_type;
+  const std::string name_key = "name: ";
+  size_t pos = 0;
+  while ((pos = content.find(from, pos)) != std::string::npos) {
+    const size_t name_pos = content.rfind(name_key, pos);
+    if (name_pos != std::string::npos) {
+      const size_t name_start = name_pos + name_key.size();
+      const std::string name = content.substr(name_start, content.find_first_of(" \r\n", name_start) - name_start);
+      if (unchanged_topics.contains(name)) {
+        pos += from.size();
+        continue;
+      }
+    }
+    content.replace(pos, from.size(), to);
+    pos += to.size();
+  }
+}
+
 void generateMetadataYaml(
     const std::filesystem::path& input_metadata, const std::filesystem::path& output_dir,
-    const std::string& new_mcap_filename, bool encoding) {
+    const std::string& new_mcap_filename, bool encoding, const std::set<std::string>& unchanged_topics) {
   std::ifstream in(input_metadata);
   std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 
@@ -47,7 +72,7 @@ void generateMetadataYaml(
   const std::string new_type =
       encoding ? "point_cloud_interfaces/msg/CompressedPointCloud2" : "sensor_msgs/msg/PointCloud2";
 
-  replaceAll(content, "type: " + old_type, "type: " + new_type);
+  replaceTopicTypes(content, old_type, new_type, unchanged_topics);
 
   // Replace .mcap filename references (in relative_file_paths and files sections)
   // Extract the original mcap filename from the "relative_file_paths:" section
@@ -356,6 +381,9 @@ int main(int argc, char** argv) {
     }
     if (decode) {
       converter.decodePointClouds(output_filename, mcap_writer_compression);
+      for (const auto& topic : converter.otherFormatTopics()) {
+        std::cout << "Topic " << topic << " is not compressed with Cloudini: copied without changes" << std::endl;
+      }
     }
     std::cout << "\nFile saved as: " << output_filename << std::endl;
 
@@ -366,7 +394,8 @@ int main(int argc, char** argv) {
       if (output_dir.empty()) {
         output_dir = std::filesystem::current_path();
       }
-      generateMetadataYaml(input_metadata, output_dir, output_path.filename().string(), encode);
+      generateMetadataYaml(
+          input_metadata, output_dir, output_path.filename().string(), encode, converter.otherFormatTopics());
     }
 
     if (parse_result.count("stats")) {
