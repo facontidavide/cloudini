@@ -106,11 +106,9 @@ void PCLPointCloudDecode(ConstBufferView serialized_data, pcl::PointCloud<PointT
 bool isSameEncodingInfo(const EncodingInfo& info1, const EncodingInfo& info2);
 
 template <typename PointT>
-inline size_t PointcloudEncode(
+inline size_t PCLPointCloudEncode(
     const pcl::PointCloud<PointT>& cloud, std::vector<uint8_t>& serialized_cloud, double resolution_XYZ) {
   // get the encoding info
-  std::cout << "  Cloud size: " << cloud.points.size() << std::endl;
-
   EncodingInfo info = ConvertToEncodingInfo(cloud, resolution_XYZ);
   const auto points_data_size = cloud.points.size() * sizeof(PointT);
 
@@ -124,7 +122,7 @@ inline size_t PointcloudEncode(
 }
 
 template <typename PointT>
-inline void PointcloudDecode(ConstBufferView serialized_data, pcl::PointCloud<PointT>& cloud) {
+inline void PCLPointCloudDecode(ConstBufferView serialized_data, pcl::PointCloud<PointT>& cloud) {
   // decode the header
   EncodingInfo header_info = DecodeHeader(serialized_data);
   // resize the cloud to the decoded size
@@ -155,10 +153,25 @@ inline void PointcloudDecode(ConstBufferView serialized_data, pcl::PointCloud<Po
     }
   }
 
+  // the points are written with the layout of PointT, which can be different from the one of the encoded cloud
+  header_info.point_step = sizeof(PointT);
+
   // decode the data
   BufferView output_view(reinterpret_cast<uint8_t*>(cloud.points.data()), cloud.points.size() * sizeof(PointT));
   PointcloudDecoder decoder;
   decoder.decode(header_info, serialized_data, output_view);
+}
+
+// Previous names of the two functions above
+template <typename PointT>
+inline size_t PointcloudEncode(
+    const pcl::PointCloud<PointT>& cloud, std::vector<uint8_t>& serialized_cloud, double resolution_XYZ) {
+  return PCLPointCloudEncode(cloud, serialized_cloud, resolution_XYZ);
+}
+
+template <typename PointT>
+inline void PointcloudDecode(ConstBufferView serialized_data, pcl::PointCloud<PointT>& cloud) {
+  PCLPointCloudDecode(serialized_data, cloud);
 }
 
 };  // namespace Cloudini
