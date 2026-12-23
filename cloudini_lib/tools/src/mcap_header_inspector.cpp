@@ -33,7 +33,13 @@ int main(int argc, char** argv) {
 
   options.add_options()("h,help", "Print usage")("f,filename", "Input MCAP file", cxxopts::value<std::string>());
 
-  auto parse_result = options.parse(argc, argv);
+  cxxopts::ParseResult parse_result;
+  try {
+    parse_result = options.parse(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << "Argument error: " << e.what() << std::endl;
+    return 1;
+  }
 
   if (parse_result.count("help")) {
     std::cout << options.help() << std::endl;

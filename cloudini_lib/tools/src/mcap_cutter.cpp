@@ -155,7 +155,13 @@ int main(int argc, char** argv) {
       "o,output", "Output MCAP file", cxxopts::value<std::string>())(
       "n,max-messages", "Maximum messages per channel", cxxopts::value<int>()->default_value("1000"));
 
-  auto parse_result = options.parse(argc, argv);
+  cxxopts::ParseResult parse_result;
+  try {
+    parse_result = options.parse(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << "Argument error: " << e.what() << std::endl;
+    return 1;
+  }
 
   if (parse_result.count("help")) {
     std::cout << options.help() << std::endl;
