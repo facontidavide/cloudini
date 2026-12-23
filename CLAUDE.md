@@ -167,10 +167,11 @@ ros2 run cloudini_ros test_direct_publisher --ros-args \
 
 **MCAP Rosbag Conversion**:
 ```bash
-# Convert a ROS2 bag directory (creates <bag_dir>_encoded/ with .mcap + metadata.yaml)
+# Convert a ROS2 bag directory (creates <bag_dir>_encoded/ with .mcap + metadata.yaml).
+# A split bag: all the files listed in metadata.yaml, with the same names; -o is then a directory
 ./build_release/tools/cloudini_rosbag_converter -c -y -f DATA/my_bag/
 
-# Convert a bare .mcap file (if sibling metadata.yaml exists, it is also transformed)
+# Convert a bare .mcap file (if sibling metadata.yaml exists, it is also transformed, unless it lists other files)
 ./build_release/tools/cloudini_rosbag_converter -c -y -f DATA/my_bag/my_bag_0.mcap
 
 # Convert with --viz: visualization-oriented lossy preprocessing
