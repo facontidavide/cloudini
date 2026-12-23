@@ -28,15 +28,20 @@ def decode_mcap_file(mcap_path: str, wasm_path: str, max_messages: int = None):
     with open(mcap_path, 'rb') as f:
         reader = make_reader(f)
 
-        # Print summary
+        # Print summary. It is optional in the MCAP format, and so are the statistics in it
+        # (e.g. a recording that was interrupted has none)
         summary = reader.get_summary()
-        print(f"\nMCAP Summary:")
-        print(f"  Duration: {summary.statistics.message_start_time / 1e9:.2f}s to {summary.statistics.message_end_time / 1e9:.2f}s")
-        print(f"  Message count: {summary.statistics.message_count}")
-        print(f"  Channels: {len(summary.channels)}")
+        if summary is None:
+            print("\nThe MCAP file has no summary")
+        else:
+            print(f"\nMCAP Summary:")
+            if summary.statistics:
+                print(f"  Duration: {summary.statistics.message_start_time / 1e9:.2f}s to {summary.statistics.message_end_time / 1e9:.2f}s")
+                print(f"  Message count: {summary.statistics.message_count}")
+            print(f"  Channels: {len(summary.channels)}")
 
-        for channel_id, channel in summary.channels.items():
-            print(f"    Channel {channel_id}: {channel.topic} ({channel.message_encoding})")
+            for channel_id, channel in summary.channels.items():
+                print(f"    Channel {channel_id}: {channel.topic} ({channel.message_encoding})")
 
         # Process messages
         msg_count = 0

@@ -137,7 +137,7 @@ struct RosPointCloud2 {
   uint32_t width = 0;                        // number of points when height == 1
   std::vector<Cloudini::PointField> fields;  // point fields
   uint32_t point_step = 0;                   // size of a single point in bytes
-  uint32_t row_step = 0;                     // size of a single row in bytes (not used)
+  uint32_t row_step = 0;                     // size of a single row in bytes, including any padding
   bool is_bigendian = false;                 // endianness (not used)
   Cloudini::ConstBufferView data;
   bool is_dense = true;  // whether all points are valid
@@ -187,6 +187,11 @@ void writePointCloudHeader(nanocdr::Encoder& encoder, const RosPointCloud2& pc_i
 // Extract information from a raw DDS message (sensor_msgs/msg/PointCloud2) or
 // (point_cloud_interfaces/msg/CompressedPointCloud2) into a RosPointCloud2 structure
 RosPointCloud2 getDeserializedPointCloudMessage(Cloudini::ConstBufferView pc2_dds_msg);
+
+// The points of the cloud without the padding that PointCloud2 allows at the end of each row
+// (row_step > width * point_step): the codec takes contiguous points. Returns pc_info.data when the rows have
+// no padding; otherwise the points are copied into `storage`, which must outlive the returned view.
+Cloudini::ConstBufferView getContiguousPoints(const RosPointCloud2& pc_info, std::vector<uint8_t>& storage);
 
 // Given as input a raw DDS message, containing a sensor_msgs/msg/PointCloud2,
 // apply compression and write the result into a point_cloud_interfaces/msg/CompressedPointCloud2.
