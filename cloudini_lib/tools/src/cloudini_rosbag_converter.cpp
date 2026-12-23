@@ -19,6 +19,8 @@
 #include <fstream>
 #include <iostream>
 #include <set>
+#include <sstream>
+#include <utility>
 #include <vector>
 
 #include "cloudini_lib/cloudini.hpp"
@@ -59,11 +61,40 @@ void replaceTopicTypes(
   }
 }
 
+std::string readTextFile(const std::filesystem::path& path) {
+  std::ifstream in(path);
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// The files of the bag: the section "relative_file_paths:" of metadata.yaml
+std::vector<std::string> listedFiles(const std::string& content) {
+  std::vector<std::string> files;
+  const size_t section_pos = content.find("relative_file_paths:");
+  if (section_pos == std::string::npos) {
+    return files;
+  }
+  std::istringstream lines(content.substr(section_pos));
+  std::string line;
+  std::getline(lines, line);  // the name of the section
+  while (std::getline(lines, line)) {
+    const size_t start = line.find_first_not_of(' ');
+    if (start == std::string::npos || line.compare(start, 2, "- ") != 0) {
+      break;
+    }
+    const size_t end = line.find_last_not_of(" \r");
+    if (end >= start + 2) {
+      files.push_back(line.substr(start + 2, end - start - 1));
+    }
+  }
+  return files;
+}
+
+// `converted_files`: input and output path of each file of the bag
 void generateMetadataYaml(
     const std::filesystem::path& input_metadata, const std::filesystem::path& output_dir,
-    const std::string& new_mcap_filename, bool encoding, const std::set<std::string>& unchanged_topics) {
-  std::ifstream in(input_metadata);
-  std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& converted_files, bool encoding,
+    const std::set<std::string>& unchanged_topics) {
+  std::string content = readTextFile(input_metadata);
 
   // Replace topic types
   const std::string old_type =
@@ -74,20 +105,13 @@ void generateMetadataYaml(
   replaceTopicTypes(content, old_type, new_type, unchanged_topics);
 
   // Replace .mcap filename references (in relative_file_paths and files sections)
-  // Extract the original mcap filename from the "relative_file_paths:" section
-  size_t rfp_pos = content.find("relative_file_paths:");
-  if (rfp_pos != std::string::npos) {
-    size_t dash_pos = content.find("- ", rfp_pos);
-    if (dash_pos != std::string::npos) {
-      size_t name_start = dash_pos + 2;
-      size_t name_end = content.find('\n', name_start);
-      std::string old_mcap_name = content.substr(name_start, name_end - name_start);
-      // Trim trailing whitespace/CR
-      while (!old_mcap_name.empty() && (old_mcap_name.back() == ' ' || old_mcap_name.back() == '\r')) {
-        old_mcap_name.pop_back();
-      }
-      if (!old_mcap_name.empty()) {
-        replaceAll(content, old_mcap_name, new_mcap_filename);
+  const auto listed_files = listedFiles(content);
+  for (const auto& listed_file : listed_files) {
+    for (const auto& [input, output] : converted_files) {
+      // a bag with one file: the file could have been renamed
+      if (listed_files.size() == 1 || std::filesystem::path(listed_file).filename() == input.filename()) {
+        replaceAll(content, listed_file, output.filename().string());
+        break;
       }
     }
   }
@@ -103,13 +127,14 @@ void generateMetadataYaml(
 int main(int argc, char** argv) {
   cxxopts::Options options("cloudini_rosbag_converter", "Encode/Decode PointCloud2 messages in MCAP files");
 
-  options.add_options()                                                                          //
-      ("h,help", "Print usage")                                                                  //
-      ("y,yes", "Auto-confirm overwrite of files")                                               //
-      ("f,filename", "Input .mcap file or ROS2 bag directory", cxxopts::value<std::string>())    //
-      ("o,output", "Output file name (default: auto-generated)", cxxopts::value<std::string>())  //
-      ("r,resolution", "Resolution applied to floating point fields",                            //
-       cxxopts::value<double>()->default_value("0.001"))                                         //
+  options.add_options()                                                                        //
+      ("h,help", "Print usage")                                                                //
+      ("y,yes", "Auto-confirm overwrite of files")                                             //
+      ("f,filename", "Input .mcap file or ROS2 bag directory", cxxopts::value<std::string>())  //
+      ("o,output", "Output file name, or directory if the bag has several files (default: auto-generated)",
+       cxxopts::value<std::string>())                                  //
+      ("r,resolution", "Resolution applied to floating point fields",  //
+       cxxopts::value<double>()->default_value("0.001"))               //
       ("profile", "Apply a profile to encoding. See '--help' for details. It can be a path to a file or a string",
        cxxopts::value<std::string>())                                 //
       ("c,compress", "Convert PointCloud2 to CompressedPointCloud2")  //
@@ -143,6 +168,7 @@ int main(int argc, char** argv) {
               << "a transformed metadata.yaml is generated alongside the output .mcap.\n"
               << "Default output is placed in a new sibling directory to avoid overwriting\n"
               << "the original bag (e.g. my_bag/ -> my_bag_encoded/).\n"
+              << "All the files of a split bag are converted when its directory is given.\n"
               << "\nDuring encoding, you can specify a custom profile, where you specify the resolution of each fields "
                  "or even remove entire fields. Example:\n\n"
               << "  --profile \"xyz:0.001; intensity:0.1; timestamp:remove\"\n"
@@ -188,8 +214,10 @@ int main(int argc, char** argv) {
   }
 
   // Resolve input: accept a bag directory or a bare .mcap file
-  std::filesystem::path mcap_file;
-  std::filesystem::path input_metadata;  // empty if no metadata.yaml found
+  std::vector<std::filesystem::path> mcap_files;  // more than one: a split bag
+  std::filesystem::path input_metadata;           // empty if no metadata.yaml found
+
+  bool in_split_bag = false;  // the input is only one of the files of the bag
 
   if (std::filesystem::is_directory(input_file)) {
     // Find metadata.yaml
@@ -201,7 +229,6 @@ int main(int argc, char** argv) {
     input_metadata = meta;
 
     // Find .mcap files
-    std::vector<std::filesystem::path> mcap_files;
     for (const auto& entry : std::filesystem::directory_iterator(input_file)) {
       if (entry.path().extension() == ".mcap") {
         mcap_files.push_back(entry.path());
@@ -211,16 +238,18 @@ int main(int argc, char** argv) {
       std::cerr << "Error: Directory does not contain any .mcap file: " << input_file << std::endl;
       return 1;
     }
-    if (mcap_files.size() > 1) {
-      std::cerr << "Error: Directory contains multiple .mcap files. Please specify the file directly." << std::endl;
-      return 1;
-    }
-    mcap_file = mcap_files[0];
+    std::sort(mcap_files.begin(), mcap_files.end());
   } else if (input_file.extension() == ".mcap") {
-    mcap_file = input_file;
+    mcap_files.push_back(input_file);
     // Check for sibling metadata.yaml. Absolute: the parent of a filename without directory is empty
     auto meta = std::filesystem::absolute(input_file).parent_path() / "metadata.yaml";
     if (std::filesystem::exists(meta)) {
+      if (listedFiles(readTextFile(meta)).size() > 1) {
+        std::cout << "The file is part of a split bag: its metadata.yaml describes all the files, so no "
+                     "metadata.yaml is written. To convert the entire bag, use its directory as input."
+                  << std::endl;
+        in_split_bag = true;
+      }
       input_metadata = meta;
     }
   } else {
@@ -228,31 +257,39 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // Determine output filename
-  std::string output_filename;
-  if (parse_result.count("output")) {
-    output_filename = parse_result["output"].as<std::string>();
-  } else if (!input_metadata.empty()) {
-    // When input has metadata.yaml, default output goes to a new sibling directory
-    auto input_dir = std::filesystem::canonical(input_metadata.parent_path());
-    auto suffix = encode ? "_encoded" : "_decoded";
-    auto output_dir = input_dir.parent_path() / (input_dir.filename().string() + suffix);
-    output_filename = (output_dir / (mcap_file.stem().string() + suffix + ".mcap")).string();
+  // Determine the output filenames
+  const std::string suffix = encode ? "_encoded" : "_decoded";
+  const bool has_output_option = parse_result.count("output") > 0;
+  // When input has metadata.yaml, default output goes to a new sibling directory
+  std::filesystem::path default_dir;
+  if (!input_metadata.empty()) {
+    const auto input_dir = std::filesystem::canonical(input_metadata.parent_path());
+    default_dir = input_dir.parent_path() / (input_dir.filename().string() + suffix);
+  }
+  std::vector<std::pair<std::filesystem::path, std::filesystem::path>> files;  // input and output
+  if (mcap_files.size() == 1 && has_output_option) {
+    std::string output_filename = parse_result["output"].as<std::string>();
+    // if filename doesn't have .mcap extension, add it
+    if (std::filesystem::path(output_filename).extension() != ".mcap") {
+      output_filename += ".mcap";
+    }
+    files.emplace_back(mcap_files[0], output_filename);
   } else {
-    output_filename = mcap_file.stem().string() + (encode ? "_encoded.mcap" : "_decoded.mcap");
+    const std::filesystem::path output_dir =
+        has_output_option ? std::filesystem::path(parse_result["output"].as<std::string>()) : default_dir;
+    if (has_output_option && output_dir.extension() == ".mcap") {
+      std::cerr << "Error: The bag has several .mcap files: the output (-o) must be a directory." << std::endl;
+      return 1;
+    }
+    for (const auto& mcap_file : mcap_files) {
+      files.emplace_back(mcap_file, output_dir / (mcap_file.stem().string() + suffix + ".mcap"));
+    }
   }
-
-  // if filename doesn't have .mcap extension, add it
-  if (std::filesystem::path(output_filename).extension() != ".mcap") {
-    output_filename += ".mcap";
-  }
+  const auto output_parent = files[0].second.parent_path();
 
   // Safety check: prevent overwriting original metadata.yaml
   if (!input_metadata.empty()) {
-    auto output_dir = std::filesystem::path(output_filename).parent_path();
-    if (output_dir.empty()) {
-      output_dir = std::filesystem::current_path();
-    }
+    auto output_dir = output_parent.empty() ? std::filesystem::current_path() : output_parent;
     auto input_dir = std::filesystem::canonical(input_metadata.parent_path());
     // Canonicalize output_dir only if it already exists
     if (std::filesystem::exists(output_dir)) {
@@ -267,7 +304,6 @@ int main(int argc, char** argv) {
   }
 
   // Create output directory if it doesn't exist
-  auto output_parent = std::filesystem::path(output_filename).parent_path();
   if (!output_parent.empty() && !std::filesystem::exists(output_parent)) {
     std::filesystem::create_directories(output_parent);
   }
@@ -281,18 +317,23 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // if file exists already, ask the user to confirm overwriting
-  if (std::filesystem::exists(output_filename) && !parse_result.count("yes")) {
-    std::cout << "Output file already exists: " << output_filename << std::endl;
-    std::cout << "Do you want to overwrite it? (y/n): ";
-    char response;
-    std::cin >> response;
-    if (response != 'y' && response != 'Y') {
-      std::cout << "Operation cancelled." << std::endl;
-      return 0;
+  // if a file exists already, ask the user to confirm overwriting
+  for (const auto& [mcap_file, output_filename] : files) {
+    if (std::filesystem::exists(output_filename) && !parse_result.count("yes")) {
+      std::cout << "Output file already exists: " << output_filename.string() << std::endl;
+      std::cout << "Do you want to overwrite it? (y/n): ";
+      char response;
+      std::cin >> response;
+      if (response != 'y' && response != 'Y') {
+        std::cout << "Operation cancelled." << std::endl;
+        return 0;
+      }
     }
   }
-  std::cout << "----------------------\nInput file: " << mcap_file << std::endl;
+  std::cout << "----------------------" << std::endl;
+  for (const auto& [mcap_file, output_filename] : files) {
+    std::cout << "Input file: " << mcap_file << std::endl;
+  }
 
   // Parse the mcap writer compression method
   Cloudini::CompressionOption mcap_writer_compression;
@@ -316,8 +357,12 @@ int main(int argc, char** argv) {
   int regular_pointclouds_count = 0;
 
   try {
-    McapConverter converter;
-    auto topics = converter.open(mcap_file);
+    // A file of a split bag may not have all the topics
+    McapConverter::TopicsMap topics;
+    for (const auto& [mcap_file, output_filename] : files) {
+      McapConverter converter;
+      topics.merge(converter.open(mcap_file));
+    }
     std::cout << "\nTopics containing Point Clouds found in the MCAP file:" << std::endl;
     for (const auto& [topic, schema] : topics) {
       std::cout << "Topic: " << topic << ", Schema: " << schema << std::endl;
@@ -341,47 +386,48 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    std::cout << "\n started processing MCAP file: " << mcap_file << std::endl;
+    std::set<std::string> other_format_topics;
+    for (const auto& [mcap_file, output_filename] : files) {
+      McapConverter converter;
+      converter.open(mcap_file);
+      std::cout << "\n started processing MCAP file: " << mcap_file << std::endl;
 
-    if (encode) {
-      if (parse_result.count("profile")) {
-        converter.addProfile(parse_result["profile"].as<std::string>());  // a string or a file
-        auto profile_resolutions = converter.getProfile();
-        std::cout << "\nApplied profile resolutions: \n";
-        for (const auto& [field, resolution] : profile_resolutions) {
-          std::cout << "  " << field << ": " << resolution << std::endl;
+      if (encode) {
+        if (parse_result.count("profile")) {
+          converter.addProfile(parse_result["profile"].as<std::string>());  // a string or a file
+          auto profile_resolutions = converter.getProfile();
+          std::cout << "\nApplied profile resolutions: \n";
+          for (const auto& [field, resolution] : profile_resolutions) {
+            std::cout << "  " << field << ": " << resolution << std::endl;
+          }
+        }
+        if (viz_lossy) {
+          std::cout << "\nViz-lossy preprocessing: drop NaN, voxel-dedupe at " << resolution
+                    << " m, quantize FLOAT64 to 1us\n";
+        }
+        converter.setEncodingVersion(parse_result["encoding-version"].as<int>());
+        converter.setRefineResolutions(parse_result.count("no-refine") == 0);
+        converter.encodePointClouds(output_filename, resolution, mcap_writer_compression, viz_lossy);
+      }
+      if (decode) {
+        converter.decodePointClouds(output_filename, mcap_writer_compression);
+        for (const auto& topic : converter.otherFormatTopics()) {
+          other_format_topics.insert(topic);
+          std::cout << "Topic " << topic << " is not compressed with Cloudini: copied without changes" << std::endl;
         }
       }
-      if (viz_lossy) {
-        std::cout << "\nViz-lossy preprocessing: drop NaN, voxel-dedupe at " << resolution
-                  << " m, quantize FLOAT64 to 1us\n";
-      }
-      converter.setEncodingVersion(parse_result["encoding-version"].as<int>());
-      converter.setRefineResolutions(parse_result.count("no-refine") == 0);
-      converter.encodePointClouds(output_filename, resolution, mcap_writer_compression, viz_lossy);
-    }
-    if (decode) {
-      converter.decodePointClouds(output_filename, mcap_writer_compression);
-      for (const auto& topic : converter.otherFormatTopics()) {
-        std::cout << "Topic " << topic << " is not compressed with Cloudini: copied without changes" << std::endl;
+      std::cout << "\nFile saved as: " << output_filename.string() << std::endl;
+
+      if (parse_result.count("stats")) {
+        std::cout << "\n";
+        converter.printStatistics();
       }
     }
-    std::cout << "\nFile saved as: " << output_filename << std::endl;
 
     // Generate transformed metadata.yaml if input had one
-    if (!input_metadata.empty()) {
-      auto output_path = std::filesystem::path(output_filename);
-      auto output_dir = output_path.parent_path();
-      if (output_dir.empty()) {
-        output_dir = std::filesystem::current_path();
-      }
-      generateMetadataYaml(
-          input_metadata, output_dir, output_path.filename().string(), encode, converter.otherFormatTopics());
-    }
-
-    if (parse_result.count("stats")) {
-      std::cout << "\n";
-      converter.printStatistics();
+    if (!input_metadata.empty() && !in_split_bag) {
+      const auto output_dir = output_parent.empty() ? std::filesystem::current_path() : output_parent;
+      generateMetadataYaml(input_metadata, output_dir, files, encode, other_format_topics);
     }
 
   } catch (const std::exception& e) {
