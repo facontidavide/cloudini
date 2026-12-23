@@ -31,10 +31,10 @@ FieldEncoderFloatN_Lossy::FieldEncoderFloatN_Lossy(const std::vector<FieldData>&
   }
 
   for (size_t i = 0; i < fields_count_; ++i) {
-    multiplier_[i] = 1.0F / (field_data[i].resolution);
-    if (multiplier_[i] <= 0.0) {
+    if (!std::isfinite(field_data[i].resolution) || field_data[i].resolution <= 0.0F) {
       throw std::runtime_error("FieldEncoderFloatN_Lossy requires a resolution with value > 0.0");
     }
+    multiplier_[i] = 1.0F / (field_data[i].resolution);
     offset_[i] = field_data[i].offset;
   }
 }
