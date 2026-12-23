@@ -47,6 +47,7 @@ class CloudiniPublisher
   TypedEncodeResult encodeTyped(const sensor_msgs::msg::PointCloud2& raw) const override;
 
  private:
+  // Defaults of the parameters; encodeTyped reads the current values
   double resolution_ = 0.001;
   // 6 (default); 5 for decoders from 1.3.1 and earlier
   int64_t encoding_version_ = Cloudini::kEncodingVersion;
