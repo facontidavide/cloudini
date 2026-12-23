@@ -14,9 +14,11 @@
  * limitations under the License.
  */
 
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 
 #include "cloudini_lib/cloudini.hpp"
 #include "cloudini_lib/ros_message_definitions.hpp"
@@ -84,11 +86,11 @@ int main(int argc, char** argv) {
     }
 
     // Find CompressedPointCloud2 channels
-    std::vector<mcap::ChannelId> compressed_channels;
+    std::set<mcap::ChannelId> compressed_channels;
     for (const auto& [channel_id, channel_ptr] : reader->channels()) {
       const auto& schema_ptr = reader->schema(channel_ptr->schemaId);
       if (schema_ptr && schema_ptr->name == compressed_schema_name) {
-        compressed_channels.push_back(channel_id);
+        compressed_channels.insert(channel_id);
         std::cout << "Found CompressedPointCloud2 topic: " << channel_ptr->topic << std::endl;
       }
     }
@@ -98,15 +100,45 @@ int main(int argc, char** argv) {
       return 0;
     }
 
-    // Read first message
+    // Do not read the entire file to search the messages of a channel that has none. The counts are optional: an
+    // empty map means that they are not available.
+    const auto& statistics = reader->statistics();
+    if (statistics && !statistics->channelMessageCounts.empty()) {
+      std::erase_if(compressed_channels, [&statistics](mcap::ChannelId channel_id) {
+        const auto it = statistics->channelMessageCounts.find(channel_id);
+        return it == statistics->channelMessageCounts.end() || it->second == 0;
+      });
+    }
+
+    // Read the first message of each topic
     mcap::ReadMessageOptions reader_options;
     mcap::ProblemCallback problem = [](const mcap::Status&) {};
 
     bool found_message = false;
     for (const auto& msg : reader->readMessages(problem, reader_options)) {
+      if (compressed_channels.empty()) {
+        break;
+      }
       // Check if this is a CompressedPointCloud2 message
-      if (std::find(compressed_channels.begin(), compressed_channels.end(), msg.channel->id) ==
-          compressed_channels.end()) {
+      if (!compressed_channels.contains(msg.channel->id)) {
+        continue;
+      }
+
+      // Parse the DDS message to extract compressed_data
+      Cloudini::ConstBufferView raw_message(msg.message.data, msg.message.dataSize);
+
+      // Extract the compressed_data field from the CompressedPointCloud2 message
+      auto pc_info = cloudini_ros::getDeserializedPointCloudMessage(raw_message);
+      if (pc_info.data.empty()) {
+        continue;  // an empty cloud has no header: use the next message
+      }
+      compressed_channels.erase(msg.channel->id);
+      found_message = true;
+
+      // CompressedPointCloud2 is also the type of the other point_cloud_transport plugins (draco, zlib, zstd)
+      constexpr size_t magic_size = Cloudini::kMagicHeaderLength;
+      if (pc_info.data.size() < magic_size || memcmp(pc_info.data.data(), Cloudini::kMagicHeader, magic_size) != 0) {
+        std::cout << "\nTopic " << msg.channel->topic << " is not compressed with Cloudini" << std::endl;
         continue;
       }
 
@@ -114,12 +146,6 @@ int main(int argc, char** argv) {
       std::cout << "Topic: " << msg.channel->topic << std::endl;
       std::cout << "Timestamp: " << msg.message.logTime << " ns" << std::endl;
       std::cout << "Message size: " << msg.message.dataSize << " bytes" << std::endl;
-
-      // Parse the DDS message to extract compressed_data
-      Cloudini::ConstBufferView raw_message(msg.message.data, msg.message.dataSize);
-
-      // Extract the compressed_data field from the CompressedPointCloud2 message
-      auto pc_info = cloudini_ros::getDeserializedPointCloudMessage(raw_message);
 
       std::cout << "\nCompressed data size: " << pc_info.data.size() << " bytes" << std::endl;
 
@@ -157,9 +183,6 @@ int main(int argc, char** argv) {
         std::cout << "  Type: " << Cloudini::ToString(field.type) << std::endl;
         std::cout << "  Resolution: " << field.resolution.value_or(1.0) << std::endl;
       }
-
-      found_message = true;
-      break;  // Stop after first message
     }
 
     if (!found_message) {
