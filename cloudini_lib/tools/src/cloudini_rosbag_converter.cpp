@@ -15,6 +15,7 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -145,6 +146,11 @@ int main(int argc, char** argv) {
   const std::filesystem::path input_file = filename_str;
 
   const double resolution = parse_result["resolution"].as<double>();
+  // the codec stores it as a float
+  if (!std::isfinite(static_cast<float>(resolution)) || static_cast<float>(resolution) <= 0.0F) {
+    std::cerr << "Error: --resolution must be a positive number." << std::endl;
+    return 1;
+  }
   const bool encode = parse_result.count("compress");
   const bool decode = parse_result.count("decode");
   const bool viz_lossy = parse_result.count("viz") > 0;
