@@ -113,15 +113,7 @@ void CloudiniSubscriberPCL::messageCallback(std::shared_ptr<rclcpp::SerializedMe
       pcl_cloud->row_step = pc_info.width * pc_info.point_step;
       pcl_cloud->is_bigendian = false;
       pcl_cloud->data.clear();
-      pcl_cloud->fields.clear();
-      for (const auto& field : pc_info.fields) {
-        pcl::PCLPointField pcl_field;
-        pcl_field.name = field.name;
-        pcl_field.offset = field.offset;
-        pcl_field.datatype = static_cast<uint8_t>(field.type);
-        pcl_field.count = 1;
-        pcl_cloud->fields.push_back(pcl_field);
-      }
+      pcl_cloud->fields = Cloudini::ConvertToPCLFields(pc_info.fields);
     } else {
       PCLPointCloudDecode(pc_info.data, *pcl_cloud);
     }

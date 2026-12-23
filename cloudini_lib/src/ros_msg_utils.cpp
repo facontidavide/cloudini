@@ -49,6 +49,33 @@ inline uint64_t packVoxelKey21(int32_t qx, int32_t qy, int32_t qz) {
   return ux | (uy << 21) | (uz << 42);
 }
 
+// `counts` has the number of elements of each field; empty: 1 for every field
+void writeHeaderWithCounts(
+    nanocdr::Encoder& encoder, const RosPointCloud2& pc_info, const std::vector<Cloudini::PointField>& fields,
+    const std::vector<uint32_t>& counts) {
+  //----- write the header -----
+  encoder.encode(pc_info.ros_header.stamp_sec);   // header_stamp_sec
+  encoder.encode(pc_info.ros_header.stamp_nsec);  // header_stamp_nsec
+  encoder.encode(pc_info.ros_header.frame_id);    // frame_id
+
+  //----- pointcloud info -----
+  encoder.encode(pc_info.height);
+  encoder.encode(pc_info.width);
+
+  //----- fields -----
+  encoder.encode(static_cast<uint32_t>(fields.size()));
+  for (size_t i = 0; i < fields.size(); ++i) {
+    encoder.encode(fields[i].name);
+    encoder.encode(fields[i].offset);
+    encoder.encode(static_cast<uint8_t>(fields[i].type));
+    encoder.encode(counts.empty() ? uint32_t{1} : counts[i]);
+  }
+
+  encoder.encode(false);  // is_bigendian, not used
+  encoder.encode(pc_info.point_step);
+  encoder.encode(static_cast<uint32_t>(pc_info.point_step * pc_info.width));
+}
+
 }  // namespace
 
 void readPointCloud2MessageCommon(nanocdr::Decoder& cdr, RosPointCloud2& result) {
@@ -66,6 +93,7 @@ void readPointCloud2MessageCommon(nanocdr::Decoder& cdr, RosPointCloud2& result)
   uint32_t num_fields = 0;
   cdr.decode(num_fields);
 
+  std::vector<uint32_t> counts;
   for (uint32_t i = 0; i < num_fields; ++i) {
     Cloudini::PointField field;
     cdr.decode(field.name);
@@ -74,8 +102,9 @@ void readPointCloud2MessageCommon(nanocdr::Decoder& cdr, RosPointCloud2& result)
     cdr.decode(type);
     field.type = static_cast<Cloudini::FieldType>(type);
 
-    uint32_t count = 0;  // not used
+    uint32_t count = 0;
     cdr.decode(count);
+    counts.push_back(count);
 
     result.fields.push_back(std::move(field));
   }
@@ -87,6 +116,8 @@ void readPointCloud2MessageCommon(nanocdr::Decoder& cdr, RosPointCloud2& result)
   cdr.decode(result.row_step);
   cdr.decode(result.data);
   cdr.decode(result.is_dense);
+
+  Cloudini::ExpandArrayFields(result.fields, counts, result.point_step);
 }
 
 RosPointCloud2 getDeserializedPointCloudMessage(Cloudini::ConstBufferView raw_dds_msg) {
@@ -112,27 +143,7 @@ Cloudini::ConstBufferView getContiguousPoints(const RosPointCloud2& pc_info, std
 }
 
 void writePointCloudHeader(nanocdr::Encoder& encoder, const RosPointCloud2& pc_info) {
-  //----- write the header -----
-  encoder.encode(pc_info.ros_header.stamp_sec);   // header_stamp_sec
-  encoder.encode(pc_info.ros_header.stamp_nsec);  // header_stamp_nsec
-  encoder.encode(pc_info.ros_header.frame_id);    // frame_id
-
-  //----- pointcloud info -----
-  encoder.encode(pc_info.height);
-  encoder.encode(pc_info.width);
-
-  //----- fields -----
-  encoder.encode(static_cast<uint32_t>(pc_info.fields.size()));
-  for (const auto& field : pc_info.fields) {
-    encoder.encode(field.name);
-    encoder.encode(field.offset);
-    encoder.encode(static_cast<uint8_t>(field.type));
-    encoder.encode(static_cast<uint32_t>(1));  // count, not used
-  }
-
-  encoder.encode(false);  // is_bigendian, not used
-  encoder.encode(pc_info.point_step);
-  encoder.encode(static_cast<uint32_t>(pc_info.point_step * pc_info.width));
+  writeHeaderWithCounts(encoder, pc_info, pc_info.fields, {});
 }
 
 Cloudini::EncodingInfo toEncodingInfo(const RosPointCloud2& pc_info) {
@@ -153,7 +164,9 @@ void convertCompressedCloudToPointCloud2(const RosPointCloud2& pc_info, std::vec
 
   pc2_dds_msg.clear();
   nanocdr::Encoder cdr_encoder(pc_info.cdr_header, pc2_dds_msg);
-  writePointCloudHeader(cdr_encoder, pc_info);
+  auto fields = pc_info.fields;
+  const auto counts = Cloudini::JoinArrayFields(fields);
+  writeHeaderWithCounts(cdr_encoder, pc_info, fields, counts);
 
   // Start writing the field PointCloud2::data
   cdr_encoder.encode(static_cast<uint32_t>(cloud_data_size));
@@ -249,6 +262,14 @@ void convertPointCloud2ToCompressedCloud(
 
 //-------------------------------------------------------------------
 
+namespace {
+// The name of an array field in the profile is used for all its elements
+ResolutionProfile::const_iterator findInProfile(const ResolutionProfile& profile, const std::string& name) {
+  const auto it = profile.find(name);
+  return it != profile.end() ? it : profile.find(std::string(Cloudini::arrayFieldName(name)));
+}
+}  // namespace
+
 void applyResolutionProfile(
     const ResolutionProfile& profile, std::vector<Cloudini::PointField>& fields,
     std::optional<float> default_resolution) {
@@ -257,13 +278,13 @@ void applyResolutionProfile(
       std::remove_if(
           fields.begin(), fields.end(),
           [&profile](const auto& field) {
-            auto profile_it = profile.find(field.name);
+            auto profile_it = findInProfile(profile, field.name);
             return (profile_it != profile.end() && profile_it->second == 0);
           }),
       fields.end());
 
   for (auto& field : fields) {
-    auto profile_it = profile.find(field.name);
+    auto profile_it = findInProfile(profile, field.name);
     if (profile_it != profile.end()) {
       field.resolution = profile_it->second;
     } else if (auto res = Cloudini::defaultFieldResolution(field, default_resolution)) {
@@ -296,7 +317,8 @@ void applyVizLossyPreprocessing(RosPointCloud2& pc_info) {
       f2.type == Cloudini::FieldType::FLOAT32 && f0.resolution.has_value() && f1.resolution.has_value() &&
       f2.resolution.has_value() && f0.resolution.value() == f1.resolution.value() &&
       f0.resolution.value() == f2.resolution.value() && f1.offset == f0.offset + 4u && f2.offset == f0.offset + 8u;
-  if (!has_triple) {
+  // the elements of an array (e.g. a normal with 3 values) are not the coordinates
+  if (!has_triple || Cloudini::arrayFieldName(f1.name) != f1.name || Cloudini::arrayFieldName(f2.name) != f2.name) {
     return;
   }
 

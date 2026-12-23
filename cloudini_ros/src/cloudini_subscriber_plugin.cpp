@@ -19,10 +19,37 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "cloudini_lib/cloudini.hpp"
 
 namespace cloudini_point_cloud_transport {
+
+namespace {
+// The publisher writes the elements of an array (count > 1) as separate fields: join them again
+std::vector<sensor_msgs::msg::PointField> joinArrayFields(const std::vector<sensor_msgs::msg::PointField>& msg_fields) {
+  std::vector<Cloudini::PointField> fields;
+  for (const auto& msg_field : msg_fields) {
+    if (msg_field.count > 1) {
+      return msg_fields;  // written by an encoder that did not separate them
+    }
+    Cloudini::PointField field;
+    field.name = msg_field.name;
+    field.offset = msg_field.offset;
+    field.type = static_cast<Cloudini::FieldType>(msg_field.datatype);
+    fields.push_back(field);
+  }
+  const auto counts = Cloudini::JoinArrayFields(fields);
+  std::vector<sensor_msgs::msg::PointField> result(fields.size());
+  for (size_t i = 0; i < fields.size(); ++i) {
+    result[i].name = fields[i].name;
+    result[i].offset = fields[i].offset;
+    result[i].datatype = static_cast<uint8_t>(fields[i].type);
+    result[i].count = counts[i];
+  }
+  return result;
+}
+}  // namespace
 
 CloudiniSubscriber::CloudiniSubscriber() : decoder_(std::make_shared<Cloudini::PointcloudDecoder>()) {
   // Constructor implementation
@@ -38,7 +65,7 @@ CloudiniSubscriber::DecodeResult CloudiniSubscriber::decodeTyped(
     empty->header = msg.header;
     empty->height = msg.height;
     empty->width = msg.width;
-    empty->fields = msg.fields;
+    empty->fields = joinArrayFields(msg.fields);
     empty->is_bigendian = false;
     empty->point_step = msg.point_step;
     empty->row_step = msg.row_step;
@@ -81,7 +108,7 @@ CloudiniSubscriber::DecodeResult CloudiniSubscriber::decodeTyped(
   result->header = msg.header;
   result->height = info.height;
   result->width = info.width;
-  result->fields = msg.fields;
+  result->fields = joinArrayFields(msg.fields);
   result->is_bigendian = false;
   result->point_step = msg.point_step;
   result->row_step = msg.row_step;

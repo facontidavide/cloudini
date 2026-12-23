@@ -102,7 +102,15 @@ CloudiniPublisher::TypedEncodeResult CloudiniPublisher::encodeTyped(const sensor
   result.header = raw.header;
   result.width = raw.width;
   result.height = raw.height;
-  result.fields = raw.fields;
+  // same fields as the Cloudini header: the subscriber compares them. The elements of an array are separate fields.
+  for (const auto& field : info.fields) {
+    sensor_msgs::msg::PointField msg_field;
+    msg_field.name = field.name;
+    msg_field.offset = field.offset;
+    msg_field.datatype = static_cast<uint8_t>(field.type);
+    msg_field.count = 1;
+    result.fields.push_back(msg_field);
+  }
   result.is_bigendian = false;
   result.point_step = raw.point_step;
   result.row_step = raw.width * raw.point_step;
