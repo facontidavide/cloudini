@@ -61,11 +61,44 @@ inline constexpr std::array<VarintPack, 625> kVarintPacks = [] {
   return table;
 }();
 
+// The entries of kVarintPacks for 4 varints of 1 to 3 bytes, by the lanes longer than 1 byte (bits 0 to 3) and
+// than 2 bytes (bits 4 to 7).
+inline constexpr std::array<VarintPack, 256> kShortVarintPacks = [] {
+  std::array<VarintPack, 256> table{};
+  for (unsigned mask = 0; mask < 256; ++mask) {
+    unsigned index = 0;
+    for (unsigned lane = 0, weight = 1; lane < 4; ++lane, weight *= 5) {
+      index += weight * (1 + ((mask >> lane) & 1u) + ((mask >> (lane + 4)) & 1u));
+    }
+    table[mask] = kVarintPacks[index];
+  }
+  return table;
+}();
+
 // Writes the varints of 4 residuals (encodeVarint64 of r: zigzag + 1), or a NaN marker byte 0 where `marker`
 // is set, or nothing where `skip` is set. Needs 16 writable bytes at `out`.
 CLOUDINI_FORCE_INLINE uint8_t* writeVarints4(__m128i residual, __m128i marker, __m128i skip, uint8_t* out) {
   const __m128i zigzag = _mm_xor_si128(_mm_slli_epi32(residual, 1), _mm_srai_epi32(residual, 31));
   const __m128i code = _mm_andnot_si128(marker, _mm_add_epi32(zigzag, _mm_set1_epi32(1)));
+  const __m128i ge2 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x7F));
+  const __m128i ge3 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x3FFF));
+  const __m128i ge4 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x1FFFFF));
+  if (_mm_movemask_epi8(_mm_or_si128(ge4, skip)) == 0) {  // the common case: 1 to 3 bytes each
+    const __m128i groups = _mm_or_si128(
+        _mm_and_si128(code, _mm_set1_epi32(0x7F)),
+        _mm_or_si128(
+            _mm_and_si128(_mm_slli_epi32(code, 1), _mm_set1_epi32(0x7F00)),
+            _mm_and_si128(_mm_slli_epi32(code, 2), _mm_set1_epi32(0x7F0000))));
+    const __m128i more =
+        _mm_or_si128(_mm_and_si128(ge2, _mm_set1_epi32(0x80)), _mm_and_si128(ge3, _mm_set1_epi32(0x8000)));
+    const int longer = _mm_movemask_ps(_mm_castsi128_ps(ge2)) | (_mm_movemask_ps(_mm_castsi128_ps(ge3)) << 4);
+    const VarintPack& pack = kShortVarintPacks[static_cast<size_t>(longer)];
+    _mm_storeu_si128(
+        reinterpret_cast<__m128i*>(out),
+        _mm_shuffle_epi8(
+            _mm_or_si128(groups, more), _mm_load_si128(reinterpret_cast<const __m128i*>(pack.shuffle))));
+    return out + pack.total;
+  }
   // 7-bit groups into bytes
   const __m128i bytes = _mm_or_si128(
       _mm_or_si128(
@@ -73,9 +106,6 @@ CLOUDINI_FORCE_INLINE uint8_t* writeVarints4(__m128i residual, __m128i marker, _
       _mm_or_si128(
           _mm_and_si128(_mm_slli_epi32(code, 2), _mm_set1_epi32(0x7F0000)),
           _mm_and_si128(_mm_slli_epi32(code, 3), _mm_set1_epi32(0x7F000000))));
-  const __m128i ge2 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x7F));
-  const __m128i ge3 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x3FFF));
-  const __m128i ge4 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x1FFFFF));
   const __m128i continuation = _mm_or_si128(
       _mm_and_si128(ge2, _mm_set1_epi32(0x80)),
       _mm_or_si128(_mm_and_si128(ge3, _mm_set1_epi32(0x8000)), _mm_and_si128(ge4, _mm_set1_epi32(0x800000))));
