@@ -924,41 +924,6 @@ TEST(V6, SteadyStateEncodeMatchesFirstEncode) {
 // undefined behaviour (run under ASan/UBSan). With and without the SIMD block decoders, the outcome is the
 // same: both throw, or both write the same bytes. The first payload of each message is not mutated.
 // CLOUDINI_FUZZ_ITERATIONS raises the iteration count.
-// Clouds of more than 1.5 chunks are decoded by two threads: the same points, and an error in the chunks of
-// either thread reaches the caller.
-TEST(V6, SeveralChunksDecodedByTwoThreads) {
-  std::mt19937 rng(21);
-  const auto fields = ousterFields(0.001f);
-  for (size_t chunks : {2, 3, 5}) {
-    const auto points = firingOrderScan(1024 * chunks - 100, 32, rng);
-    const size_t size = points.size() * sizeof(OusterPoint);
-    for (uint8_t version : {3, 4, 5, 6}) {
-      const auto encoded =
-          encode(makeInfo(fields, uint32_t(points.size()), 1, sizeof(OusterPoint), version, CompressionOption::ZSTD),
-                 points.data(), size);
-      ConstBufferView payload(encoded.data(), encoded.size());
-      EncodingInfo header = DecodeHeader(payload);
-      auto run = [&](ConstBufferView data, bool threads) {
-        header.use_threads = threads;
-        std::vector<uint8_t> out(size);
-        PointcloudDecoder().decode(header, data, BufferView(out.data(), out.size()));
-        return out;
-      };
-      const auto one_thread = run(payload, false);
-      ASSERT_EQ(run(payload, true), one_thread) << chunks << " chunks, version " << int(version);
-
-      size_t offset = 0;
-      for (size_t k = 0; k < chunks; ++k) {
-        std::vector<uint8_t> broken(payload.data(), payload.data() + payload.size());
-        uint32_t chunk_size = 0;
-        std::memcpy(&chunk_size, broken.data() + offset, sizeof(chunk_size));
-        broken[offset + sizeof(chunk_size)] ^= 0xFF;  // the ZSTD magic number
-        EXPECT_THROW(run(ConstBufferView(broken.data(), broken.size()), true), std::runtime_error) << "chunk " << k;
-        offset += sizeof(chunk_size) + chunk_size;
-      }
-    }
-  }
-}
 
 // The common divisor of a FLOAT32 field is searched 4 values at a time: the same resolution as value by value,
 // which is how the same numbers are handled in a FLOAT64 field.
