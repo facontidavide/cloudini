@@ -233,6 +233,11 @@ class FieldEncoderFloat_Gorilla : public FieldEncoder {
     return written;
   }
 
+  // Nothing to flush: encode() writes whole bytes.
+  size_t flush(BufferView& /*output*/) override {
+    return 0;
+  }
+
   void reset() override {
     prev_bits_ = 0;
     prev_leading_ = kLeadingSentinel;
@@ -249,6 +254,10 @@ class FieldEncoderFloat_Gorilla : public FieldEncoder {
   IntType prev_bits_ = 0;
   uint8_t prev_leading_ = kLeadingSentinel;
   uint8_t prev_trailing_ = 0;
+  // Unused. They keep the object layout of 1.5.1: programs instantiate this template too, and share its symbols
+  // with the library.
+  [[maybe_unused]] uint64_t reserved_bit_buf_ = 0;
+  [[maybe_unused]] uint8_t reserved_bit_count_ = 0;
   bool first_ = true;
 };
 
@@ -298,8 +307,13 @@ inline size_t FieldEncoderFloat_Gorilla<FloatType>::encode(const ConstBufferView
     memcpy(output.data(), &low, sizeof(low));
     memcpy(output.data() + sizeof(low), &high, sizeof(high));
   } else {  // the end of the buffer: only the bytes of the record
+    if (output.size() < bytes) {
+      throw std::runtime_error("FieldEncoderFloat_Gorilla: output buffer too small");
+    }
     memcpy(output.data(), &low, std::min(bytes, sizeof(low)));
-    memcpy(output.data() + sizeof(low), &high, bytes - std::min(bytes, sizeof(low)));
+    if (bytes > sizeof(low)) {
+      memcpy(output.data() + sizeof(low), &high, bytes - sizeof(low));
+    }
   }
   output.trim_front(bytes);
   return bytes;

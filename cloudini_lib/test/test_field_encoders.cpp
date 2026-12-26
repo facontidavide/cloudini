@@ -538,6 +538,38 @@ TEST(FieldEncoders, FloatGorilla_RejectsInvalidWindows) {
   EXPECT_NO_THROW(decodeSecond({0x83, 0x1F, 0, 0, 0, 0, 0, 0, 0, 0}));
 }
 
+// A record that does not fit the output throws and writes nothing; an empty input throws.
+TEST(FieldEncoders, FloatGorilla_OutputTooSmallAndEmptyInput) {
+  using namespace Cloudini;
+  const double values[2] = {1.5, -1.0 / 3.0};  // records of 8 and 9 bytes
+  const size_t sizes[2] = {8, 9};
+  for (int k = 0; k < 2; ++k) {
+    for (size_t room = 0; room <= sizes[k]; ++room) {
+      FieldEncoderFloat_Gorilla<double> encoder(0);
+      std::vector<uint8_t> first(16);
+      BufferView first_out(first.data(), first.size());
+      if (k == 1) {
+        encoder.encode(ConstBufferView(reinterpret_cast<const uint8_t*>(&values[0]), sizeof(double)), first_out);
+      }
+      std::vector<uint8_t> bytes(room + 16, 0xAB);
+      BufferView out(bytes.data(), room);
+      const ConstBufferView point(reinterpret_cast<const uint8_t*>(&values[k]), sizeof(double));
+      if (room < sizes[k]) {
+        EXPECT_THROW(encoder.encode(point, out), std::runtime_error) << room;
+        EXPECT_EQ(bytes, std::vector<uint8_t>(room + 16, 0xAB)) << room;
+      } else {
+        EXPECT_EQ(encoder.encode(point, out), sizes[k]);
+        EXPECT_EQ(bytes[room], 0xAB);
+      }
+    }
+  }
+  FieldDecoderFloat_Gorilla<double> decoder(0);
+  double value = 0;
+  ConstBufferView empty;
+  EXPECT_THROW(
+      decoder.decode(empty, BufferView(reinterpret_cast<uint8_t*>(&value), sizeof(value))), std::runtime_error);
+}
+
 // Full PointcloudEncoder/Decoder round-trip in LOSSLESS mode across multiple
 // kPointsPerChunk-sized chunks; exercises the chunk-flush integration.
 TEST(FieldEncoders, PointcloudLossless_Gorilla_MultiChunk) {

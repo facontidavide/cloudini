@@ -312,6 +312,9 @@ class FieldDecoderFloat_Gorilla : public FieldDecoder {
   }
 
   void decode(ConstBufferView& input, BufferView dest_point_view) override {
+    if (input.empty()) {
+      throw std::runtime_error("FieldDecoderFloat_Gorilla: truncated input");
+    }
     // from a zero-padded copy: a record that ends beyond the input is truncated
     uint8_t padded[kReadBytes] = {};
     memcpy(padded, input.data(), std::min(input.size(), kReadBytes));
@@ -372,6 +375,10 @@ class FieldDecoderFloat_Gorilla : public FieldDecoder {
   IntType prev_bits_ = 0;
   uint8_t prev_leading_ = kLeadingSentinel;
   uint8_t prev_trailing_ = 0;
+  // Unused. They keep the object layout of 1.5.1: programs instantiate this template too, and share its symbols
+  // with the library.
+  [[maybe_unused]] uint64_t reserved_bit_buf_ = 0;
+  [[maybe_unused]] uint8_t reserved_bit_count_ = 0;
   bool first_ = true;
 };
 
