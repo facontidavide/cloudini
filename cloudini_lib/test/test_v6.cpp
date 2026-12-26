@@ -960,6 +960,45 @@ TEST(V6, SeveralChunksDecodedByTwoThreads) {
   }
 }
 
+// The common divisor of a FLOAT32 field is searched 4 values at a time: the same resolution as value by value,
+// which is how the same numbers are handled in a FLOAT64 field.
+TEST(V6, RefinedResolutionOfFloat32MatchesFloat64) {
+  struct Point {
+    double d;
+    float f;
+    float pad;
+  };
+  std::mt19937 rng(22);
+  size_t refined_count = 0;
+  for (int trial = 0; trial < 2000; ++trial) {
+    std::vector<Point> points(1 + rng() % 70);
+    const uint32_t steps[] = {1, 2, 6, 10, 250};
+    const uint32_t step = steps[rng() % 5];
+    for (auto& p : points) {
+      p.f = float(int(rng() % 2001) - 1000) * float(step) * 0.001f;
+    }
+    // sometimes one odd value anywhere: another divisor, a NaN, a zero, a huge value, an infinity
+    const float odd[] = {0.004f, std::nanf(""), 0.0f, -1.0e20f, 9.1e12f, std::numeric_limits<float>::infinity()};
+    if (rng() % 2) {
+      points[rng() % points.size()].f = odd[rng() % 6];
+    }
+    for (auto& p : points) {
+      p.d = double(p.f);
+    }
+    EncodingInfo info;
+    info.fields = {{"d", offsetof(Point, d), FieldType::FLOAT64, 0.001f},
+                   {"f", offsetof(Point, f), FieldType::FLOAT32, 0.001f}};
+    info.width = uint32_t(points.size());
+    info.height = 1;
+    info.point_step = sizeof(Point);
+    RefineResolutionsToData(
+        info, ConstBufferView(reinterpret_cast<const uint8_t*>(points.data()), points.size() * sizeof(Point)));
+    ASSERT_EQ(*info.fields[1].resolution, *info.fields[0].resolution) << "trial " << trial;
+    refined_count += *info.fields[1].resolution != 0.001f;
+  }
+  EXPECT_GT(refined_count, 500u);
+}
+
 TEST(V6, MutatedPayloadsNeverCrash) {
   size_t iterations = 150;
   if (const char* env = std::getenv("CLOUDINI_FUZZ_ITERATIONS")) {

@@ -397,7 +397,58 @@ float refinedResolution(const PointField& field, float resolution, ConstBufferVi
   uint64_t gcd = 0;
   double gcd_value = 0.0;
   double inv_gcd = 0.0;
+  size_t next = 0;
+#if defined(__SSE4_1__)
+  // FLOAT32, 4 values per step while they are all multiples of the divisor found so far: the arithmetic of the
+  // loop below. Returns how many of the values from `i` it has handled; the loop takes over at the first group
+  // with a NaN, a value out of range or a new divisor.
+  auto skip_multiples = [&](size_t i) {
+    const size_t start = i;
+    const __m128d abs_mask = _mm_castsi128_pd(_mm_set1_epi64x(std::numeric_limits<int64_t>::max()));
+    const __m128d inv_res = _mm_set1_pd(inv_resolution), limit = _mm_set1_pd(9.0e15);
+    const __m128d g = _mm_set1_pd(gcd_value), inv_g = _mm_set1_pd(inv_gcd);
+    __m128d largest_value = _mm_setzero_pd(), largest_quantized = _mm_setzero_pd();
+    const uint8_t* p = cloud_data.data() + i * point_step + field.offset;
+    for (; i + 4 <= points; i += 4, p += 4 * point_step) {
+      float f0, f1, f2, f3;
+      memcpy(&f0, p, sizeof(float));
+      memcpy(&f1, p + point_step, sizeof(float));
+      memcpy(&f2, p + 2 * point_step, sizeof(float));
+      memcpy(&f3, p + 3 * point_step, sizeof(float));
+      const __m128d v[2] = {
+          _mm_and_pd(_mm_cvtps_pd(_mm_setr_ps(f0, f1, 0.0F, 0.0F)), abs_mask),
+          _mm_and_pd(_mm_cvtps_pd(_mm_setr_ps(f2, f3, 0.0F, 0.0F)), abs_mask)};
+      __m128d q[2], ok = _mm_castsi128_pd(_mm_set1_epi32(-1));
+      for (int k = 0; k < 2; ++k) {
+        q[k] = _mm_round_pd(_mm_mul_pd(v[k], inv_res), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m128d steps = _mm_round_pd(_mm_mul_pd(q[k], inv_g), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        // false for NaN and infinity
+        ok = _mm_and_pd(ok, _mm_and_pd(_mm_cmplt_pd(q[k], limit), _mm_cmpeq_pd(_mm_mul_pd(steps, g), q[k])));
+      }
+      if (_mm_movemask_pd(ok) != 3) {
+        break;
+      }
+      largest_value = _mm_max_pd(largest_value, _mm_max_pd(v[0], v[1]));
+      largest_quantized = _mm_max_pd(largest_quantized, _mm_max_pd(q[0], q[1]));
+    }
+    auto fold = [](double current, __m128d lanes) {
+      return std::max({current, _mm_cvtsd_f64(lanes), _mm_cvtsd_f64(_mm_unpackhi_pd(lanes, lanes))});
+    };
+    max_abs_value = fold(max_abs_value, largest_value);
+    max_quantized = fold(max_quantized, largest_quantized);
+    return i - start;
+  };
+#endif
   for (size_t i = 0; i < points; ++i) {
+#if defined(__SSE4_1__)
+    if (i >= next && gcd != 0 && field.type == FieldType::FLOAT32) {
+      i += skip_multiples(i);
+      next = i + 4;  // not again before the group it stopped at is done
+      if (i >= points) {
+        break;
+      }
+    }
+#endif
     const double value = value_at(i);
     if (std::isnan(value)) {
       continue;
