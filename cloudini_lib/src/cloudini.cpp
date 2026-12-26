@@ -20,10 +20,6 @@
 #include <immintrin.h>
 #endif
 
-#if defined(__linux__)
-#include <sched.h>
-#endif
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -35,7 +31,6 @@
 #include <span>
 #include <sstream>
 #include <stdexcept>
-#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -1085,19 +1080,6 @@ void PointcloudDecoder::decode(const EncodingInfo& info, ConstBufferView compres
   decodeImpl(in_bounds_info, compressed_data, output);
 }
 
-#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
-// False when the thread is pinned to one CPU: a second thread would only add its own cost.
-static bool hasSecondCpu() {
-#if defined(__linux__)
-  cpu_set_t allowed;
-  if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
-    return CPU_COUNT(&allowed) > 1;
-  }
-#endif
-  return std::thread::hardware_concurrency() > 1;
-}
-#endif
-
 void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView compressed_data, BufferView output) {
   // read the header
   updateDecoders(info);
@@ -1145,23 +1127,15 @@ void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView com
              uint64_t{field.offset} + static_cast<uint64_t>(SizeOf(field.type)) > info.point_step;
     });
     if (info.use_threads && !overlap && points >= half * detail::kPointsPerChunk + detail::kPointsPerChunk / 2 &&
-        hasSecondCpu()) {
-      // The thread lives inside this call: get() joins it, or the destructor of the future when this half throws.
-      std::future<void> second_half;
-      try {
-        second_half = std::async(std::launch::async, [&] {
-          PointcloudDecoder decoder;
-          decoder.updateDecoders(info);
-          decode_chunks(decoder, half, chunks.size());
-        });
-      } catch (const std::system_error&) {
-        // no thread to be had: decode everything here
-      }
-      if (second_half.valid()) {
-        decode_chunks(*this, 0, half);
-        second_half.get();
-        return;
-      }
+        std::thread::hardware_concurrency() > 1) {
+      auto second_half = std::async(std::launch::async, [&] {
+        PointcloudDecoder decoder;
+        decoder.updateDecoders(info);
+        decode_chunks(decoder, half, chunks.size());
+      });
+      decode_chunks(*this, 0, half);  // if it throws, the destructor of the future waits for the thread
+      second_half.get();
+      return;
     }
 #endif
     decode_chunks(*this, 0, chunks.size());
