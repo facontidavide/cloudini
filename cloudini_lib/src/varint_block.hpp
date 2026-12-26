@@ -34,6 +34,65 @@ namespace Cloudini::detail {
 #define CLOUDINI_HAS_VARINT_BLOCKS 1
 
 //------------------------------------------------------------------------------------------
+// Block encoding: 4 varints with one byte shuffle.
+
+// Byte shuffle that packs 4 varints of 0 to 4 bytes (lane k at bytes 4k to 4k + 3) to the front, by
+// l0 + 5 l1 + 25 l2 + 125 l3, and the packed length.
+struct VarintPack {
+  alignas(16) uint8_t shuffle[16];
+  uint8_t total;
+};
+inline constexpr std::array<VarintPack, 625> kVarintPacks = [] {
+  std::array<VarintPack, 625> table{};
+  for (int index = 0; index < 625; ++index) {
+    for (uint8_t& byte : table[index].shuffle) {
+      byte = 0x80;  // a zero byte in the output
+    }
+    int rest = index, pos = 0;
+    for (int lane = 0; lane < 4; ++lane) {
+      const int len = rest % 5;
+      rest /= 5;
+      for (int b = 0; b < len; ++b) {
+        table[index].shuffle[pos++] = static_cast<uint8_t>(lane * 4 + b);
+      }
+    }
+    table[index].total = static_cast<uint8_t>(pos);
+  }
+  return table;
+}();
+
+// Writes the varints of 4 residuals (encodeVarint64 of r: zigzag + 1), or a NaN marker byte 0 where `marker`
+// is set, or nothing where `skip` is set. Needs 16 writable bytes at `out`.
+CLOUDINI_FORCE_INLINE uint8_t* writeVarints4(__m128i residual, __m128i marker, __m128i skip, uint8_t* out) {
+  const __m128i zigzag = _mm_xor_si128(_mm_slli_epi32(residual, 1), _mm_srai_epi32(residual, 31));
+  const __m128i code = _mm_andnot_si128(marker, _mm_add_epi32(zigzag, _mm_set1_epi32(1)));
+  // 7-bit groups into bytes
+  const __m128i bytes = _mm_or_si128(
+      _mm_or_si128(
+          _mm_and_si128(code, _mm_set1_epi32(0x7F)), _mm_and_si128(_mm_slli_epi32(code, 1), _mm_set1_epi32(0x7F00))),
+      _mm_or_si128(
+          _mm_and_si128(_mm_slli_epi32(code, 2), _mm_set1_epi32(0x7F0000)),
+          _mm_and_si128(_mm_slli_epi32(code, 3), _mm_set1_epi32(0x7F000000))));
+  const __m128i ge2 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x7F));
+  const __m128i ge3 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x3FFF));
+  const __m128i ge4 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x1FFFFF));
+  const __m128i continuation = _mm_or_si128(
+      _mm_and_si128(ge2, _mm_set1_epi32(0x80)),
+      _mm_or_si128(_mm_and_si128(ge3, _mm_set1_epi32(0x8000)), _mm_and_si128(ge4, _mm_set1_epi32(0x800000))));
+  // length 1 to 4 (compare masks are -1), 0 where skipped
+  __m128i len = _mm_sub_epi32(_mm_sub_epi32(_mm_sub_epi32(_mm_set1_epi32(1), ge2), ge3), ge4);
+  len = _mm_andnot_si128(skip, len);
+  const __m128i weighted = _mm_mullo_epi32(len, _mm_setr_epi32(1, 5, 25, 125));
+  const __m128i sum2 = _mm_add_epi32(weighted, _mm_shuffle_epi32(weighted, _MM_SHUFFLE(1, 0, 3, 2)));
+  const int index = _mm_cvtsi128_si32(_mm_add_epi32(sum2, _mm_shuffle_epi32(sum2, _MM_SHUFFLE(2, 3, 0, 1))));
+  const VarintPack& pack = kVarintPacks[static_cast<size_t>(index)];
+  const __m128i packed = _mm_shuffle_epi8(
+      _mm_or_si128(bytes, continuation), _mm_load_si128(reinterpret_cast<const __m128i*>(pack.shuffle)));
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(out), packed);
+  return out + pack.total;
+}
+
+//------------------------------------------------------------------------------------------
 // Block decoding of a stream of varints (encodeVarint64: zig-zag + 1, 7 bits per byte): up to 4 values per
 // byte shuffle, into a column of int32. It handles the streams whose varints have at most 4 bytes (values
 // below 2^27 in magnitude) and no zero code (the NaN marker of the float streams, invalid elsewhere), and
