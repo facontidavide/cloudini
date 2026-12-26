@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -30,6 +31,8 @@
 #include <span>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 #include "chunk_writer.hpp"
 #include "cloudini_lib/encoding_utils.hpp"
@@ -1037,9 +1040,11 @@ void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView com
   }
 
   if (info.version >= 3) {
-    size_t points_remaining = static_cast<size_t>(info.width) * static_cast<size_t>(info.height);
+    // The chunks are independent: find them all first.
+    std::vector<ConstBufferView> chunks;
+    const size_t points = static_cast<size_t>(info.width) * static_cast<size_t>(info.height);
     while (!compressed_data.empty()) {
-      if (points_remaining == 0) {
+      if (chunks.size() * detail::kPointsPerChunk >= points) {
         throw std::runtime_error("Encoded data contains more chunks than declared points");
       }
       uint32_t chunk_size = 0;
@@ -1047,15 +1052,42 @@ void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView com
       if (chunk_size > compressed_data.size()) {
         throw std::runtime_error("Invalid chunk size found while decoding");
       }
-      ConstBufferView chunk_view(compressed_data.data(), chunk_size);
-      const size_t points_in_chunk = std::min(points_remaining, detail::kPointsPerChunk);
-      decodeChunk(info, chunk_view, output, points_in_chunk);
+      chunks.emplace_back(compressed_data.data(), chunk_size);
       compressed_data.trim_front(chunk_size);
-      points_remaining -= points_in_chunk;
     }
-    if (points_remaining != 0) {
+    if (chunks.size() * detail::kPointsPerChunk < points) {
       throw std::runtime_error("Encoded data ended before all declared points were decoded");
     }
+
+    auto decode_chunks = [&](PointcloudDecoder& decoder, size_t first, size_t last) {
+      for (size_t k = first; k < last; ++k) {
+        const size_t first_point = k * detail::kPointsPerChunk;
+        const size_t offset = std::min(output.size(), first_point * info.point_step);
+        BufferView chunk_output(output.data() + offset, output.size() - offset);
+        decoder.decodeChunk(info, chunks[k], chunk_output, std::min(points - first_point, detail::kPointsPerChunk));
+      }
+    };
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+    // The second half of the chunks on another thread, with a decoder of its own, when it is worth a thread.
+    // Not when the points overlap (a field ends beyond point_step): those are written in order.
+    const size_t half = (chunks.size() + 1) / 2;
+    const bool overlap = std::any_of(info.fields.begin(), info.fields.end(), [&](const PointField& field) {
+      return field.offset != kDecodeButSkipStore &&
+             uint64_t{field.offset} + static_cast<uint64_t>(SizeOf(field.type)) > info.point_step;
+    });
+    if (info.use_threads && !overlap && points >= half * detail::kPointsPerChunk + detail::kPointsPerChunk / 2 &&
+        std::thread::hardware_concurrency() > 1) {
+      auto second_half = std::async(std::launch::async, [&] {
+        PointcloudDecoder decoder;
+        decoder.updateDecoders(info);
+        decode_chunks(decoder, half, chunks.size());
+      });
+      decode_chunks(*this, 0, half);  // if it throws, the destructor of the future waits for the thread
+      second_half.get();
+      return;
+    }
+#endif
+    decode_chunks(*this, 0, chunks.size());
   } else {
     decodeChunk(info, compressed_data, output, /*expected_points=*/0);
   }

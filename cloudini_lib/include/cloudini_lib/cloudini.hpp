@@ -95,8 +95,9 @@ struct EncodingInfo {
   // the second step is a general purpose compression
   CompressionOption compression_opt = CompressionOption::ZSTD;
 
-  // When false, compression runs in the calling thread instead of a worker thread.
-  // Ignored when compression_opt == NONE. False by default in WebAssembly builds without pthreads, where
+  // When false, compression runs in the calling thread instead of a worker thread (ignored when
+  // compression_opt == NONE), and decoding does not use a second thread for clouds of several chunks (more
+  // than 49152 points). Not part of the header: DecodeHeader() returns the default. False by default in WebAssembly builds without pthreads, where
   // starting a thread throws.
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
   bool use_threads = false;
