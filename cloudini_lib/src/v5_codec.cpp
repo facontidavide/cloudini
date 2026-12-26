@@ -930,42 +930,12 @@ void writeValueToPoint(uint64_t value, uint8_t* dst) {
   }
 }
 
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
-// A delta-varint section of n values of at most 4 bytes: the varints unpacked into a column (see
-// varint_block.hpp), then running sums and stores, 4 values per step. The sums wrap around like the 64-bit
-// ones of the value-by-value loop, whose low bytes they are. False, with `input` untouched, when that loop
-// must decode the section: a varint longer than 4 bytes, or a malformed stream.
-template <size_t Bytes>
-bool decodeDeltaVarintBlocks(ConstBufferView& input, uint8_t* out, size_t point_step, size_t n) {
-  const uint8_t* stream_end = nullptr;
-  const int32_t* const diffs = readVarintColumn(input, n, stream_end);
-  if (!diffs) {
-    return false;
-  }
-  __m128i carry = _mm_setzero_si128();
-  for (size_t i = 0; i < n; i += 4) {
-    const __m128i sums = prefixSum4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(diffs + i)), carry);
-    storeLanes<Bytes>(out + i * point_step, point_step, sums, std::min<size_t>(4, n - i));
-  }
-  input.trim_front(static_cast<size_t>(stream_end - input.data()));
-  return true;
-}
-#endif
-
 template <size_t Bytes, bool Store>
 void decodeV5AdaptiveIntValues(
     const V5AdaptiveIntField& field, AdaptiveIntMode mode, ConstBufferView& input, uint8_t* output_base,
     size_t point_step, size_t expected_points) {
   switch (mode) {
     case AdaptiveIntMode::DeltaVarint: {
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
-      if constexpr (Store && Bytes <= 4) {
-        if (g_block_decoders &&
-            decodeDeltaVarintBlocks<Bytes>(input, output_base + field.offset, point_step, expected_points)) {
-          break;
-        }
-      }
-#endif
       uint64_t prev = 0;
       size_t i = 0;
       // While a longest-possible varint is readable, skip the per-byte bounds checks.
@@ -1269,10 +1239,7 @@ void DecodeV5Stage1Chunk(
   // Typically only the xyz(i) vector is left here, when every other field is an adaptive section.
   DecodePoints(decoders, encoded_view, chunk_output, info.point_step, expected_points);
 
-  const std::vector<V5AdaptiveIntField> adaptive_fields = getV5AdaptiveFields(info);
-  for (const auto& field : adaptive_fields) {
-    decodeV5AdaptiveIntSection(field, encoded_view, chunk_output, info.point_step, expected_points);
-  }
+  DecodeAdaptiveIntSections(info, encoded_view, chunk_output, info.point_step, expected_points);
   if (!encoded_view.empty()) {
     throw std::runtime_error("V5 chunk has trailing bytes after decode");
   }
@@ -1383,9 +1350,129 @@ void AdaptiveIntSectionsEncoder::encodeChunk(
   }
 }
 
+#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+namespace {
+
+// Delta-varint sections of values of at most 4 bytes, unpacked into columns and stored together, so that the
+// points of a chunk (1.5 MB for an Ouster) are swept once and not once per field.
+class DeferredDeltaVarints {
+ public:
+  DeferredDeltaVarints(uint8_t* points, size_t point_step, size_t count)
+      : points_(points), point_step_(point_step), count_(count) {}
+
+  // Unpacks the section at the start of `input`, after its mode byte. False, with `input` untouched, when it must
+  // be decoded value by value: a varint longer than 4 bytes, or a malformed stream.
+  bool add(const V5AdaptiveIntField& field, ConstBufferView& input) {
+    if (used_ == columns_.size()) {
+      store();
+    }
+    int32_t* const diffs = threadVarintColumn(columns_.size() * (count_ + 4)) + used_ * (count_ + 4);
+    const uint8_t* stream_end = nullptr;
+    if (!readVarintStream(input.data(), input.data() + input.size(), count_, diffs, stream_end)) {
+      return false;
+    }
+    std::memset(diffs + count_, 0, 4 * sizeof(int32_t));
+    columns_[used_++] = {diffs, field.offset, field.bytes_per_value, _mm_setzero_si128()};
+    input.trim_front(static_cast<size_t>(stream_end - input.data()));
+    return true;
+  }
+
+  // Writes the values of the sections added so far.
+  void store() {
+    const size_t block = used_ == 1 ? count_ : 64;  // the points of a block fit the L1 cache with room to spare
+    for (size_t first = 0; first < count_ && used_ > 0; first += block) {
+      const size_t last = std::min(count_, first + block);
+      for (size_t k = 0; k < used_; ++k) {
+        columns_[k].bytes_per_value == 2 ? storeBlock<2>(columns_[k], first, last)
+                                         : storeBlock<4>(columns_[k], first, last);
+      }
+    }
+    used_ = 0;
+  }
+
+ private:
+  struct Column {
+    const int32_t* diffs = nullptr;
+    size_t offset = 0;
+    size_t bytes_per_value = 0;
+    __m128i carry = _mm_setzero_si128();
+  };
+
+  // Running sums that wrap around like the 64-bit ones, whose low bytes they are.
+  template <size_t Bytes>
+  void storeBlock(Column& column, size_t first, size_t last) {
+    // locals: the stores through uint8_t* could alias the members
+    const size_t step = point_step_;
+    const int32_t* const diffs = column.diffs;
+    uint8_t* out = points_ + column.offset + first * step;
+    __m128i carry = column.carry;
+    size_t i = first;
+    for (; i + 4 <= last; i += 4, out += 4 * step) {
+      storeLanes<Bytes>(out, step, prefixSum4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(diffs + i)), carry), 4);
+    }
+    if (i < last) {
+      const __m128i sums = prefixSum4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(diffs + i)), carry);
+      storeLanes<Bytes>(out, step, sums, last - i);
+    }
+    column.carry = carry;
+  }
+
+  uint8_t* points_;
+  size_t point_step_;
+  size_t count_;
+  std::array<Column, 8> columns_;
+  size_t used_ = 0;
+};
+
+bool isStored(const V5AdaptiveIntField& field) {
+  return field.offset != kDecodeButSkipStore;
+}
+
+// The stored integer fields are inside the points and do not overlap: the order in which they are stored is free.
+bool haveSeparateBytes(const std::vector<V5AdaptiveIntField>& fields, size_t point_step) {
+  auto end = [](const V5AdaptiveIntField& f) { return uint64_t{f.offset} + f.bytes_per_value; };
+  for (size_t a = 0; a < fields.size(); ++a) {
+    if (!isStored(fields[a])) {
+      continue;
+    }
+    if (end(fields[a]) > point_step) {
+      return false;
+    }
+    for (size_t b = 0; b < a; ++b) {
+      if (isStored(fields[b]) && fields[a].offset < end(fields[b]) && fields[b].offset < end(fields[a])) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
+#endif
+
 void DecodeAdaptiveIntSections(
     const EncodingInfo& info, ConstBufferView& input, uint8_t* points, size_t point_step, size_t count) {
-  for (const auto& field : getV5AdaptiveFields(info)) {
+  const std::vector<V5AdaptiveIntField> fields = getV5AdaptiveFields(info);
+#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+  constexpr size_t kMaxFields = 64;  // the test for overlaps is quadratic
+  if (g_block_decoders && fields.size() <= kMaxFields && haveSeparateBytes(fields, point_step)) {
+    DeferredDeltaVarints deferred(points, point_step, count);
+    for (const auto& field : fields) {
+      if (field.bytes_per_value <= 4 && isStored(field) && !input.empty() &&
+          input.data()[0] == static_cast<uint8_t>(AdaptiveIntMode::DeltaVarint)) {
+        ConstBufferView section(input.data() + 1, input.size() - 1);
+        if (deferred.add(field, section)) {
+          input = section;
+          continue;
+        }
+      }
+      decodeV5AdaptiveIntSection(field, input, points, point_step, count);
+    }
+    deferred.store();
+    return;
+  }
+#endif
+  for (const auto& field : fields) {
     decodeV5AdaptiveIntSection(field, input, points, point_step, count);
   }
 }
