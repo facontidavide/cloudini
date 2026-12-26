@@ -394,8 +394,8 @@ float refinedResolution(const PointField& field, float resolution, ConstBufferVi
   uint64_t gcd = 0;
   double gcd_value = 0.0;
   double inv_gcd = 0.0;
-  size_t next = 0;
 #if defined(__SSE4_1__)
+  size_t next = 0;  // where to try skip_multiples() again
   // FLOAT32, 4 values per step while they are all multiples of the divisor found so far: the arithmetic of the
   // loop below. Returns how many of the values from `i` it has handled; the loop takes over at the first group
   // with a NaN, a value out of range or a new divisor.
