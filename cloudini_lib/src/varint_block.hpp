@@ -296,11 +296,55 @@ bool findVarintStarts(
   return found == N;
 }
 
+// Decodes the start of a stream while most of its varints have one byte, as in the slowly changing fields: 16 of
+// them per step, without a chain. Groups of 16 bytes with a longer varint go through unpackVarints(); it stops
+// when more than a quarter of the groups do, and near the end. Advances `ptr`, `out` and `count` (the values
+// left). False for a malformed stream or a varint longer than 4 bytes.
+inline bool readSingleByteVarints(const uint8_t*& ptr, const uint8_t* readable_end, size_t& count, int32_t*& out) {
+  const __m128i one = _mm_set1_epi8(1);
+  const __m128i zero = _mm_setzero_si128();
+  int budget = 16;  // groups with longer varints that may still come
+  while (count >= 16 && readable_end - ptr >= 32 && budget > 0) {
+    const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+    if (_mm_movemask_epi8(codes) != 0) {
+      budget -= 3;
+      for (const uint8_t* const group_end = ptr + 16; ptr < group_end && count >= 4;) {
+        const int32_t* const before = out;
+        if (!unpackVarints(ptr, out)) {
+          return false;
+        }
+        count -= static_cast<size_t>(out - before);
+      }
+      continue;
+    }
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(codes, zero)) != 0) {
+      return false;
+    }
+    budget = std::min(budget + 1, 64);
+    // encodeVarint64 in reverse, in bytes: minus 1, then zig-zag
+    const __m128i u = _mm_sub_epi8(codes, one);
+    const __m128i value = _mm_xor_si128(
+        _mm_and_si128(_mm_srli_epi16(u, 1), _mm_set1_epi8(0x7F)), _mm_sub_epi8(zero, _mm_and_si128(u, one)));
+    auto* const lanes = reinterpret_cast<__m128i*>(out);
+    _mm_storeu_si128(lanes, _mm_cvtepi8_epi32(value));
+    _mm_storeu_si128(lanes + 1, _mm_cvtepi8_epi32(_mm_srli_si128(value, 4)));
+    _mm_storeu_si128(lanes + 2, _mm_cvtepi8_epi32(_mm_srli_si128(value, 8)));
+    _mm_storeu_si128(lanes + 3, _mm_cvtepi8_epi32(_mm_srli_si128(value, 12)));
+    ptr += 16;
+    out += 16;
+    count -= 16;
+  }
+  return true;
+}
+
 // The `count` varints of the stream at `begin`, which ends somewhere before `readable_end`, into `out` (room
 // for count + 3 values). On success `stream_end` is the end of the stream.
 inline bool readVarintStream(
     const uint8_t* begin, const uint8_t* readable_end, size_t count, int32_t* out, const uint8_t*& stream_end) {
   constexpr size_t N = kVarintChains;
+  if (!readSingleByteVarints(begin, readable_end, count, out)) {
+    return false;
+  }
   if (count < 16 * N) {  // not worth the scan
     std::array<const uint8_t*, 1> one = {begin};
     if (!readVarintStreams<1>(one, {readable_end}, readable_end, {count}, {out})) {
