@@ -35,6 +35,7 @@ option(CLOUDINI_FORCE_VENDORED_DEPS "Force vendored dependencies" ON)
 option(CLOUDINI_WITH_PCL "Build the tests, tools and benchmarks of the (header-only) PCL conversions when PCL is found" ${CLOUDINI_IS_TOP_LEVEL})
 option(CLOUDINI_INSTALL "Generate install rules" ${CLOUDINI_IS_TOP_LEVEL})
 option(CLOUDINI_WASM_SIMD "WebAssembly: use WASM SIMD (the SSE4.1 code paths, translated by Emscripten)" ON)
+option(CLOUDINI_ARM_SIMD "64-bit ARM: use NEON (the SSE4.1 code paths, translated by sse2neon)" ON)
 
 # Every target, including LZ4 and ZSTD. Engines without WASM SIMD (Safari before 16.4) cannot load the module:
 # build with -DCLOUDINI_WASM_SIMD=OFF for them.
@@ -186,6 +187,19 @@ if(NOT EMSCRIPTEN)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|i686")
     if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
       target_compile_options(cloudini_lib PRIVATE -msse4.1)
+    endif()
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" AND NOT MSVC)
+    # No fused multiply-add (the default of GCC on ARM): RefineResolutionsToData would round differently than on
+    # x86 and could choose other resolutions.
+    target_compile_options(cloudini_lib PRIVATE -ffp-contract=off)
+    if(CLOUDINI_ARM_SIMD)
+      include(cmake/find_or_download_sse2neon.cmake)
+      find_or_download_sse2neon()
+      if(SSE2NEON_INCLUDE_DIR)
+        # used only by the .cpp files: neither installed nor exported
+        target_compile_definitions(cloudini_lib PRIVATE CLOUDINI_USE_SSE2NEON)
+        target_include_directories(cloudini_lib SYSTEM PRIVATE "$<BUILD_INTERFACE:${SSE2NEON_INCLUDE_DIR}>")
+      endif()
     endif()
   endif()
 

@@ -523,7 +523,10 @@ void callback(std::shared_ptr<rclcpp::SerializedMessage> msg) {
 ## Development Notes
 
 - Uses CPM for dependency management - set `CPM_SOURCE_CACHE` environment variable to avoid re-downloading
-- Supports SSE4.1 optimizations on x86_64
+- Supports SSE4.1 optimizations on x86_64; 64-bit ARM runs the same code through the sse2neon translation header
+  (`CLOUDINI_ARM_SIMD=ON`, downloaded at configure time; without network pass `-DSSE2NEON_INCLUDE_DIR=<folder>`).
+  Write SIMD code under `CLOUDINI_SSE41` from the internal `src/simd.hpp`; the encoded bytes must stay the same on
+  both (`scripts/bench_arm.sh` prints speed and hashes)
 - Address sanitizer enabled automatically in Debug builds on GCC/Clang
 - Custom intrinsics for SIMD operations in `include/cloudini_lib/intrinsics.hpp`
 - Field encoders support both lossy (quantized floats) and lossless compression modes

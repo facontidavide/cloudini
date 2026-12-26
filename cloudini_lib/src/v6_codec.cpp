@@ -33,6 +33,7 @@
 #include "cloudini_lib/encoding_utils.hpp"
 #include "cloudini_lib/field_encoder.hpp"
 #include "codec_common.hpp"
+#include "simd.hpp"
 #include "v5_codec.hpp"
 #include "varint_block.hpp"
 
@@ -287,7 +288,7 @@ struct V6PointQuantized {
   int zero;
 };
 
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
 // x, y, z of a point in lanes 0-2, 0 in lane 3.
 CLOUDINI_FORCE_INLINE __m128 loadV6Xyz(const V6Geometry& geometry, const uint8_t* point) {
   if (geometry.contiguous) {
@@ -302,7 +303,7 @@ CLOUDINI_FORCE_INLINE __m128 loadV6Xyz(const V6Geometry& geometry, const uint8_t
 
 // false when a value is infinite or quantizes beyond kV6FloatQuantized.
 CLOUDINI_FORCE_INLINE bool quantizeV6Point(const V6Geometry& geometry, const uint8_t* point, V6PointQuantized& out) {
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
   const __m128 v = loadV6Xyz(geometry, point);
   const __m128 inv =
       _mm_setr_ps(geometry.inv_resolution_f[0], geometry.inv_resolution_f[1], geometry.inv_resolution_f[2], 0.0f);
@@ -316,7 +317,7 @@ CLOUDINI_FORCE_INLINE bool quantizeV6Point(const V6Geometry& geometry, const uin
   }
   out.nan = _mm_movemask_ps(is_nan) & 7;
   out.zero = _mm_movemask_ps(_mm_cmpeq_ps(v, _mm_setzero_ps())) & 7;
-  _mm_store_si128(reinterpret_cast<__m128i*>(out.q), _mm_cvtps_epi32(_mm_andnot_ps(is_nan, scaled)));
+  _mm_store_si128(reinterpret_cast<__m128i*>(out.q), roundedToInt32x4(_mm_andnot_ps(is_nan, scaled)));
   return true;
 #else
   out.nan = 0;
@@ -344,7 +345,7 @@ V6MaskKind scanV6MaskKind(const V6Geometry& geometry, const uint8_t* points, siz
   size_t nan_points = 0, zero_points = 0;
   for (size_t i = 0; i < n; ++i) {
     const uint8_t* point = points + i * point_step;
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
     const __m128 v = loadV6Xyz(geometry, point);
     nan_points += (_mm_movemask_ps(_mm_cmpunord_ps(v, v)) & 7) == 7;
     zero_points += (_mm_movemask_ps(_mm_cmpeq_ps(v, _mm_setzero_ps())) & 7) == 7;
@@ -494,7 +495,7 @@ size_t encodeV6Axis(
   return static_cast<size_t>(cursor - out);
 }
 
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
 //------------------------------------------------------------------------------------------
 // Block coder: the streams of encodeV6GeometryFused in phases over the whole chunk, with 4 values per step.
 //
@@ -584,7 +585,7 @@ CLOUDINI_FORCE_INLINE bool quantizeV6x4(__m128 v, __m128 inv_resolution, __m128i
   if (_mm_movemask_ps(_mm_andnot_ps(is_nan, _mm_cmpnlt_ps(magnitude, _mm_set1_ps(kV6FloatQuantized)))) != 0) {
     return false;
   }
-  q = _mm_cvtps_epi32(_mm_andnot_ps(is_nan, scaled));
+  q = roundedToInt32x4(_mm_andnot_ps(is_nan, scaled));
   return true;
 }
 
@@ -747,7 +748,7 @@ template <V6Predictor P, V6MaskKind M>
 bool encodeV6GeometryFused(
     const V6Geometry& geometry, const uint8_t* points, size_t point_step, size_t n, size_t lag, V6Streams& streams,
     uint8_t* valid_bits) {
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
   switch (encodeV6GeometryBlocks<P, M>(geometry, points, point_step, n, lag, streams, valid_bits)) {
     case V6BlockResult::Coded:
       return true;
@@ -956,7 +957,7 @@ void encodeV6FloatColumn(
   uint8_t* cursor = streams.data[0].data();
   int64_t previous = 0;
   size_t i = 0;
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
   {  // 4 values per step while they stay in float precision; the loop below codes the rest
     const __m128 inv = _mm_set1_ps(inv_resolution_f);
     const __m128i none = _mm_setzero_si128();

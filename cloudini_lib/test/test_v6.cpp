@@ -1319,3 +1319,71 @@ TEST(V6, IntegerDeltasWrapAround) {
     }
   }
 }
+
+// The encoded and decoded bytes do not depend on the platform: hashes from the x86-64 build. The values are
+// built without libm; they include rounding ties, infinities, NaN and values out of the int32 and int64 ranges.
+TEST(V6, SameBytesOnEveryPlatform) {
+  struct Point {
+    float x, y, z, intensity;
+    double range;
+    uint32_t t;
+    float gain;
+  };
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  auto make_cloud = [&](bool special) {
+    std::mt19937 rng(7);
+    auto value = [&](uint32_t steps, float unit) { return (float(rng() % steps) - float(steps / 2)) * unit; };
+    std::vector<Point> points(5000);
+    for (size_t i = 0; i < points.size(); ++i) {
+      auto& p = points[i];
+      p = {float(i % 640) * 0.0117f + value(64, 0x1p-11f), value(4096, 0x1p-6f), value(1 << 20, 0x1p-10f),
+           float(rng() % 255), double(value(1 << 22, 0x1p-9f)) * 1.1, uint32_t(i * 55), value(1000, 0.0137f)};
+      if (special && i % 97 == 0) {
+        const float specials[] = {kInf, -kInf, kNaN, 3e6f, -3e15f, 1e30f, -0.0f, 0x1p-12f};
+        const float s = specials[rng() % 8];
+        (i % 2 ? p.x : p.gain) = s;
+        p.intensity = s;
+        p.range = double(s);
+      }
+    }
+    return points;
+  };
+  uint64_t hash = 14695981039346656037ull;  // FNV-1a
+  auto add = [&hash](const std::vector<uint8_t>& bytes) {
+    for (const uint8_t byte : bytes) {
+      hash = (hash ^ byte) * 1099511628211ull;
+    }
+  };
+  std::vector<uint64_t> hashes;
+  for (const uint8_t version : {uint8_t(4), uint8_t(5), uint8_t(6)}) {
+    for (const bool special : {false, true}) {
+      hash = 14695981039346656037ull;
+      const auto points = make_cloud(special);
+      const size_t size = points.size() * sizeof(Point);
+      for (const float resolution : {0.001f, 0x1p-9f}) {  // a power of 2 has many ties
+        const std::vector<PointField> fields = {
+            {"x", offsetof(Point, x), FieldType::FLOAT32, resolution},
+            {"y", offsetof(Point, y), FieldType::FLOAT32, resolution},
+            {"z", offsetof(Point, z), FieldType::FLOAT32, resolution},
+            {"intensity", offsetof(Point, intensity), FieldType::FLOAT32, resolution},
+            {"range", offsetof(Point, range), FieldType::FLOAT64, resolution},
+            {"t", offsetof(Point, t), FieldType::UINT32, std::nullopt},
+            {"gain", offsetof(Point, gain), FieldType::FLOAT32, resolution}};
+        for (const bool refine : {false, true}) {
+          auto info = makeInfo(fields, uint32_t(points.size()), 1, sizeof(Point), version, CompressionOption::NONE);
+          if (refine) {
+            RefineResolutionsToData(info, ConstBufferView(reinterpret_cast<const uint8_t*>(points.data()), size));
+          }
+          const auto encoded = encode(info, points.data(), size);
+          add(encoded);
+          add(decode(encoded));
+        }
+      }
+      hashes.push_back(hash);
+    }
+  }
+  const std::vector<uint64_t> expected = {10291309145279895670ull, 15801542487809498073ull, 3743626780513127252ull,
+                                          3649789223992122926ull,  747898691760763723ull,   5770573253923214830ull};
+  EXPECT_EQ(hashes, expected);
+}

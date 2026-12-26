@@ -78,3 +78,38 @@ jobs:
               ctest --test-dir "$build_dir/consumer" --output-on-failure
             done
           done
+
+  # The SSE4.1 code paths translated to NEON by sse2neon (ON), and the scalar code (OFF). The test
+  # V6.SameBytesOnEveryPlatform compares the output with the one of x86-64.
+  build-arm:
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        arm_simd: ['ON', 'OFF']
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libgtest-dev
+
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ github.workflow }}-arm-${{ matrix.arm_simd }}
+
+      - name: Configure
+        run: cmake -S cloudini_lib -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCLOUDINI_ARM_SIMD=${{ matrix.arm_simd }}
+
+      - name: Check that the NEON code is built
+        if: matrix.arm_simd == 'ON'
+        run: grep -q CLOUDINI_USE_SSE2NEON build/CMakeFiles/cloudini_lib.dir/flags.make
+
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure

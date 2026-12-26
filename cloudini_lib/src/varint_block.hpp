@@ -25,12 +25,12 @@
 #include <limits>
 #include <utility>
 
-#include "cloudini_lib/intrinsics.hpp"
 #include "codec_common.hpp"
+#include "simd.hpp"
 
 namespace Cloudini::detail {
 
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
 #define CLOUDINI_HAS_VARINT_BLOCKS 1
 
 //------------------------------------------------------------------------------------------
@@ -471,6 +471,6 @@ CLOUDINI_FORCE_INLINE void storeLanes(uint8_t* point, size_t step, __m128i v, si
   }
 }
 
-#endif  // __SSE4_1__
+#endif  // CLOUDINI_SSE41
 
 }  // namespace Cloudini::detail

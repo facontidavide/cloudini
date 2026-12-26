@@ -16,10 +16,6 @@
 
 #include "cloudini_lib/cloudini.hpp"
 
-#if defined(__SSE4_1__)
-#include <immintrin.h>
-#endif
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -35,6 +31,7 @@
 #include "cloudini_lib/encoding_utils.hpp"
 #include "cloudini_lib/yaml_parser.hpp"
 #include "codec_common.hpp"
+#include "simd.hpp"
 #include "v4_codec.hpp"
 #include "v5_codec.hpp"
 #include "v6_codec.hpp"
@@ -336,7 +333,7 @@ float refinedResolution(const PointField& field, float resolution, ConstBufferVi
   bool all_integers = true;
   bool any_value = false;
   size_t first = 0;
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
   // FLOAT32, 4 values per step: the same answers as the loop below (an infinity returns `resolution`
   // wherever it is, so the order of the checks does not matter).
   if (field.type == FieldType::FLOAT32) {

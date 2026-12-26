@@ -357,7 +357,13 @@ inline size_t FieldEncoderFloat_Lossy<FloatType>::encode(const ConstBufferView& 
     output.trim_front(1);
     return 1;
   }
-  const int64_t value = static_cast<int64_t>(std::round(value_real * multiplier_));
+  const FloatType steps = std::round(value_real * multiplier_);
+#if defined(__aarch64__) || defined(_M_ARM64)
+  // Infinite or too large: the INT64_MIN that the conversion gives on x86, where ARM saturates. Same bytes.
+  const int64_t value = std::fabs(steps) < FloatType(0x1p63) ? static_cast<int64_t>(steps) : INT64_MIN;
+#else
+  const int64_t value = static_cast<int64_t>(steps);
+#endif
   const int64_t delta = value - prev_value_;
   prev_value_ = value;
   auto count = encodeVarint64(delta, output.data());

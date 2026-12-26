@@ -229,11 +229,14 @@ struct alignas(16) Vector4i {
 #if defined(ARCH_X86_SSE)
     return Vector4i(_mm_sub_epi32(data.m, other.data.m));
 #else  // Scalar fallback
+    auto sub = [](int32_t a, int32_t b) {  // wraps around, like _mm_sub_epi32
+      return static_cast<int32_t>(static_cast<uint32_t>(a) - static_cast<uint32_t>(b));
+    };
     return Vector4i(
-        data.v[0] - other.data.v[0],  //
-        data.v[1] - other.data.v[1],  //
-        data.v[2] - other.data.v[2],  //
-        data.v[3] - other.data.v[3]);
+        sub(data.v[0], other.data.v[0]),  //
+        sub(data.v[1], other.data.v[1]),  //
+        sub(data.v[2], other.data.v[2]),  //
+        sub(data.v[3], other.data.v[3]));
 #endif
   }
 
@@ -285,18 +288,23 @@ struct alignas(16) Vector4i {
 // Casting
 //-----------------------------------------------------------------------
 
-// Cast Vector4f (float) to Vector4i (int32_t) using truncation
+// Cast Vector4f (float) to Vector4i (int32_t), rounded to the nearest integer
 inline Vector4i cast_vector4f_to_vector4i(const Vector4f& float_vec) {
 #if defined(__SSE4_1__)  // Requires SSE2
   // Converts four floats (__m128) to four 32-bit signed integers (__m128i)
   // using rounding
   return _mm_cvtps_epi32(_mm_round_ps(float_vec.data.m, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 #else
+  // The values of _mm_cvtps_epi32: ties to even, INT32_MIN for NaN and out of range
+  auto to_int = [](float value) {
+    const float rounded = std::nearbyint(value);
+    return rounded >= -0x1p31f && rounded < 0x1p31f ? static_cast<int32_t>(rounded) : INT32_MIN;
+  };
   return Vector4i(
-      static_cast<int32_t>(std::round(float_vec.data.v[0])),  //
-      static_cast<int32_t>(std::round(float_vec.data.v[1])),  //
-      static_cast<int32_t>(std::round(float_vec.data.v[2])),  //
-      static_cast<int32_t>(std::round(float_vec.data.v[3])));
+      to_int(float_vec.data.v[0]),  //
+      to_int(float_vec.data.v[1]),  //
+      to_int(float_vec.data.v[2]),  //
+      to_int(float_vec.data.v[3]));
 #endif
 }
 
