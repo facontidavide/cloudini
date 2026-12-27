@@ -347,6 +347,17 @@ class FieldEncoderFloatN_Lossy : public FieldEncoder {
 };
 
 //------------------------------------------------------------------------------------------
+// The int64 of a rounded value; INT64_MIN when it is infinite or too large, so that every target writes the same
+// bytes. The conversion instruction of x86-64 gives that by itself, others do not (ARM saturates).
+template <typename FloatType>
+inline int64_t stepsToInt64(FloatType steps) {
+#if defined(__x86_64__) || defined(_M_X64)
+  return static_cast<int64_t>(steps);
+#else
+  return std::fabs(steps) < FloatType(0x1p63) ? static_cast<int64_t>(steps) : INT64_MIN;
+#endif
+}
+
 template <typename FloatType>
 inline size_t FieldEncoderFloat_Lossy<FloatType>::encode(const ConstBufferView& point_view, BufferView& output) {
   FloatType value_real;
@@ -357,13 +368,7 @@ inline size_t FieldEncoderFloat_Lossy<FloatType>::encode(const ConstBufferView& 
     output.trim_front(1);
     return 1;
   }
-  const FloatType steps = std::round(value_real * multiplier_);
-#if defined(__aarch64__) || defined(_M_ARM64)
-  // Infinite or too large: the INT64_MIN that the conversion gives on x86, where ARM saturates. Same bytes.
-  const int64_t value = std::fabs(steps) < FloatType(0x1p63) ? static_cast<int64_t>(steps) : INT64_MIN;
-#else
-  const int64_t value = static_cast<int64_t>(steps);
-#endif
+  const int64_t value = stepsToInt64(std::round(value_real * multiplier_));
   const int64_t delta = value - prev_value_;
   prev_value_ = value;
   auto count = encodeVarint64(delta, output.data());

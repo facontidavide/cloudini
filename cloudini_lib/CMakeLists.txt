@@ -145,6 +145,9 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   # The codec runs much faster with -O3 than with the -O2 of RelWithDebInfo
   # (the default of ROS/colcon builds) or of distribution packages:
   target_compile_options(cloudini_lib PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O3>)
+  # No fused multiply-add, the default of GCC on every target that has it (64-bit ARM, x86 with -march=native):
+  # RefineResolutionsToData would round differently and could choose other resolutions.
+  target_compile_options(cloudini_lib PRIVATE -ffp-contract=off)
 endif()
 
 target_include_directories(cloudini_lib
@@ -184,23 +187,27 @@ target_link_libraries(cloudini_lib
 )
 
 if(NOT EMSCRIPTEN)
+  # What src/simd.hpp needs. Used only by the .cpp files (neither installed nor exported) and by the test of an
+  # internal header (test/CMakeLists.txt).
+  set(CLOUDINI_SIMD_OPTIONS "")
+  set(CLOUDINI_SIMD_DEFINITIONS "")
+  set(CLOUDINI_SIMD_INCLUDE_DIR "")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|i686")
     if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-      target_compile_options(cloudini_lib PRIVATE -msse4.1)
+      set(CLOUDINI_SIMD_OPTIONS -msse4.1)
     endif()
-  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" AND NOT MSVC)
-    # No fused multiply-add (the default of GCC on ARM): RefineResolutionsToData would round differently than on
-    # x86 and could choose other resolutions.
-    target_compile_options(cloudini_lib PRIVATE -ffp-contract=off)
-    if(CLOUDINI_ARM_SIMD)
-      include(cmake/find_or_download_sse2neon.cmake)
-      find_or_download_sse2neon()
-      if(SSE2NEON_INCLUDE_DIR)
-        # used only by the .cpp files: neither installed nor exported
-        target_compile_definitions(cloudini_lib PRIVATE CLOUDINI_USE_SSE2NEON)
-        target_include_directories(cloudini_lib SYSTEM PRIVATE "$<BUILD_INTERFACE:${SSE2NEON_INCLUDE_DIR}>")
-      endif()
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" AND NOT MSVC AND CLOUDINI_ARM_SIMD)
+    include(cmake/find_or_download_sse2neon.cmake)
+    find_or_download_sse2neon()
+    if(SSE2NEON_INCLUDE_DIR)
+      set(CLOUDINI_SIMD_DEFINITIONS CLOUDINI_USE_SSE2NEON)
+      set(CLOUDINI_SIMD_INCLUDE_DIR "${SSE2NEON_INCLUDE_DIR}")
     endif()
+  endif()
+  target_compile_options(cloudini_lib PRIVATE ${CLOUDINI_SIMD_OPTIONS})
+  target_compile_definitions(cloudini_lib PRIVATE ${CLOUDINI_SIMD_DEFINITIONS})
+  if(CLOUDINI_SIMD_INCLUDE_DIR)
+    target_include_directories(cloudini_lib SYSTEM PRIVATE "$<BUILD_INTERFACE:${CLOUDINI_SIMD_INCLUDE_DIR}>")
   endif()
 
   find_package(benchmark QUIET)
