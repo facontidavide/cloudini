@@ -16,6 +16,7 @@
 
 #include "cloudini_lib/field_decoder.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -174,5 +175,81 @@ void FieldDecoderFloatN_Lossy::decodePointsImpl(
   // the last few points, through the checked per-point decode()
   FieldDecoder::decodePoints(input, output + i * point_step, point_step, count - i);
 }
+
+//------------------------------------------------------------------------------------------
+template <typename FloatType>
+inline size_t FieldDecoderFloat_Gorilla<FloatType>::decodeRecord(const uint8_t* ptr) {
+  if (first_) {  // raw
+    first_ = false;
+    memcpy(&prev_bits_, ptr, sizeof(IntType));
+    return sizeof(IntType);
+  }
+  uint64_t low;
+  memcpy(&low, ptr, sizeof(low));
+  if ((low & 1u) == 0) {  // same value as previous
+    return 1;
+  }
+  unsigned header_bits = 2;
+  if ((low & 2u) == 0) {
+    // Reuse previous window. The encoder writes a new window first.
+    if (prev_leading_ == kLeadingSentinel) {
+      throw std::runtime_error("FieldDecoderFloat_Gorilla: window reused before it is set");
+    }
+  } else {
+    // New window: leading(5), meaningful-1(6).
+    header_bits = 13;
+    const auto leading = static_cast<unsigned>((low >> 2) & 31u);
+    const auto window = static_cast<unsigned>((low >> 7) & 63u) + 1;
+    if (leading + window > kTypeBits) {
+      throw std::runtime_error("FieldDecoderFloat_Gorilla: window larger than the value");
+    }
+    prev_leading_ = static_cast<uint8_t>(leading);
+    prev_trailing_ = static_cast<uint8_t>(kTypeBits - leading - window);
+  }
+  const unsigned meaningful = static_cast<unsigned>(kTypeBits) - prev_leading_ - prev_trailing_;  // 1 to 64
+  uint64_t high;
+  memcpy(&high, ptr + sizeof(low), sizeof(high));
+  const uint64_t bits = ((low >> header_bits) | (high << (64 - header_bits))) & (~uint64_t{0} >> (64 - meaningful));
+  prev_bits_ ^= static_cast<IntType>(bits << prev_trailing_);
+  return (header_bits + meaningful + 7) / 8;
+}
+
+template <typename FloatType>
+void FieldDecoderFloat_Gorilla<FloatType>::decode(ConstBufferView& input, BufferView dest_point_view) {
+  if (input.empty()) {
+    throw std::runtime_error("FieldDecoderFloat_Gorilla: truncated input");
+  }
+  // from a zero-padded copy: a record that ends beyond the input is truncated
+  uint8_t padded[kReadBytes] = {};
+  memcpy(padded, input.data(), std::min(input.size(), kReadBytes));
+  const size_t bytes = decodeRecord(padded);
+  if (bytes > input.size()) {
+    throw std::runtime_error("FieldDecoderFloat_Gorilla: truncated input");
+  }
+  store(dest_point_view.data());
+  input.trim_front(bytes);
+}
+
+template <typename FloatType>
+void FieldDecoderFloat_Gorilla<FloatType>::decodeUnchecked(const uint8_t*& ptr, uint8_t* point) {
+  ptr += decodeRecord(ptr);
+  store(point);
+}
+
+template <typename FloatType>
+void FieldDecoderFloat_Gorilla<FloatType>::decodePoints(
+    ConstBufferView& input, uint8_t* output, size_t point_step, size_t count) {
+  const uint8_t* ptr = input.data();
+  const uint8_t* const end = input.data() + input.size();
+  size_t i = 0;
+  for (; i < count && static_cast<size_t>(end - ptr) >= kReadBytes; ++i) {
+    FieldDecoderFloat_Gorilla::decodeUnchecked(ptr, output + i * point_step);
+  }
+  input.trim_front(static_cast<size_t>(ptr - input.data()));
+  FieldDecoder::decodePoints(input, output + i * point_step, point_step, count - i);  // the last few points
+}
+
+template class FieldDecoderFloat_Gorilla<float>;
+template class FieldDecoderFloat_Gorilla<double>;
 
 }  // namespace Cloudini

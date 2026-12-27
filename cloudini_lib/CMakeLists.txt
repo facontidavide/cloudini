@@ -120,6 +120,7 @@ SET(CLOUDINI_SRC
   src/v4_codec.cpp
   src/v5_codec.cpp
   src/v6_codec.cpp
+  src/varint_block.cpp
 )
 
 if(ament_cmake_FOUND)

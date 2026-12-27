@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <stdexcept>
 
@@ -311,43 +310,16 @@ class FieldDecoderFloat_Gorilla : public FieldDecoder {
     min_input_bytes_ = 0;  // decode() throws on truncation
   }
 
-  void decode(ConstBufferView& input, BufferView dest_point_view) override {
-    if (input.empty()) {
-      throw std::runtime_error("FieldDecoderFloat_Gorilla: truncated input");
-    }
-    // from a zero-padded copy: a record that ends beyond the input is truncated
-    uint8_t padded[kReadBytes] = {};
-    memcpy(padded, input.data(), std::min(input.size(), kReadBytes));
-    IntType value_bits;
-    const size_t bytes = decodeRecord(padded, value_bits);
-    if (bytes > input.size()) {
-      throw std::runtime_error("FieldDecoderFloat_Gorilla: truncated input");
-    }
-    store(dest_point_view.data(), value_bits);
-    input.trim_front(bytes);
-  }
+  void decode(ConstBufferView& input, BufferView dest_point_view) override;
 
-  void decodePoints(ConstBufferView& input, uint8_t* output, size_t point_step, size_t count) override {
-    const uint8_t* ptr = input.data();
-    const uint8_t* const end = input.data() + input.size();
-    size_t i = 0;
-    for (; i < count && static_cast<size_t>(end - ptr) >= kReadBytes; ++i) {
-      FieldDecoderFloat_Gorilla::decodeUnchecked(ptr, output + i * point_step);
-    }
-    input.trim_front(static_cast<size_t>(ptr - input.data()));
-    FieldDecoder::decodePoints(input, output + i * point_step, point_step, count - i);  // the last few points
-  }
+  void decodePoints(ConstBufferView& input, uint8_t* output, size_t point_step, size_t count) override;
 
   // The bytes that decodeUnchecked() reads, more than the longest record (10).
   size_t maxInputBytes() const override {
     return kReadBytes;
   }
 
-  void decodeUnchecked(const uint8_t*& ptr, uint8_t* point) override {
-    IntType value_bits;
-    ptr += decodeRecord(ptr, value_bits);
-    store(point, value_bits);
-  }
+  void decodeUnchecked(const uint8_t*& ptr, uint8_t* point) override;
 
   void reset() override {
     prev_bits_ = 0;
@@ -362,12 +334,13 @@ class FieldDecoderFloat_Gorilla : public FieldDecoder {
   static constexpr uint8_t kLeadingSentinel = 255;
   static constexpr size_t kReadBytes = 16;
 
-  // Decodes the record at `ptr` (kReadBytes readable bytes) and returns its size in bytes.
-  inline size_t decodeRecord(const uint8_t* ptr, IntType& value_bits);
+  // Decodes the record at `ptr` (kReadBytes readable bytes) into prev_bits_ and returns its size in bytes.
+  size_t decodeRecord(const uint8_t* ptr);
 
-  inline void store(uint8_t* point, IntType value_bits) const {
+  // Writes the last decoded value.
+  void store(uint8_t* point) const {
     if (offset_ != kDecodeButSkipStore) {
-      memcpy(point + offset_, &value_bits, sizeof(FloatType));
+      memcpy(point + offset_, &prev_bits_, sizeof(FloatType));
     }
   }
 
@@ -382,45 +355,9 @@ class FieldDecoderFloat_Gorilla : public FieldDecoder {
   bool first_ = true;
 };
 
-template <typename FloatType>
-inline size_t FieldDecoderFloat_Gorilla<FloatType>::decodeRecord(const uint8_t* ptr, IntType& value_bits) {
-  if (first_) {  // raw
-    first_ = false;
-    memcpy(&prev_bits_, ptr, sizeof(IntType));
-    value_bits = prev_bits_;
-    return sizeof(IntType);
-  }
-  uint64_t low;
-  memcpy(&low, ptr, sizeof(low));
-  if ((low & 1u) == 0) {  // same value as previous
-    value_bits = prev_bits_;
-    return 1;
-  }
-  unsigned header_bits = 2;
-  if ((low & 2u) == 0) {
-    // Reuse previous window. The encoder writes a new window first.
-    if (prev_leading_ == kLeadingSentinel) {
-      throw std::runtime_error("FieldDecoderFloat_Gorilla: window reused before it is set");
-    }
-  } else {
-    // New window: leading(5), meaningful-1(6).
-    header_bits = 13;
-    const auto leading = static_cast<unsigned>((low >> 2) & 31u);
-    const auto window = static_cast<unsigned>((low >> 7) & 63u) + 1;
-    if (leading + window > kTypeBits) {
-      throw std::runtime_error("FieldDecoderFloat_Gorilla: window larger than the value");
-    }
-    prev_leading_ = static_cast<uint8_t>(leading);
-    prev_trailing_ = static_cast<uint8_t>(kTypeBits - leading - window);
-  }
-  const unsigned meaningful = static_cast<unsigned>(kTypeBits) - prev_leading_ - prev_trailing_;  // 1 to 64
-  uint64_t high;
-  memcpy(&high, ptr + sizeof(low), sizeof(high));
-  const uint64_t bits = ((low >> header_bits) | (high << (64 - header_bits))) & (~uint64_t{0} >> (64 - meaningful));
-  prev_bits_ ^= static_cast<IntType>(bits << prev_trailing_);
-  value_bits = prev_bits_;
-  return (header_bits + meaningful + 7) / 8;
-}
+// instantiated in field_decoder.cpp
+extern template class FieldDecoderFloat_Gorilla<float>;
+extern template class FieldDecoderFloat_Gorilla<double>;
 
 //------------------------------------------------------------------------------------------
 // Specialization for multiple consecutive floats
