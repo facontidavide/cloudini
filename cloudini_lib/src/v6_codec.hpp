@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -40,6 +41,57 @@ constexpr uint32_t kV6ReprobeInterval = 16;
 // mask, one stream per field. Requires LOSSY and x, y, z as the first three FLOAT32 fields with a
 // resolution in (0, 1e18); other version-6 clouds use the V5 chunk layout (the decoder decides the same way).
 bool UsesV6Codec(const EncodingInfo& info);
+
+// A spin model as an encoder uses it.
+struct V6SpinCandidate {
+  V6SpinModel model;
+  std::vector<uint8_t> parameters;  // the model as it is stored,
+  V6SpinStorage storage;            // and how
+  size_t field = kNoField;          // the integer field that has its distances, if any
+};
+
+// Something that is tried again after 1, 2, 4... clouds.
+struct V6Backoff {
+  uint32_t wait = 0;  // clouds until then
+  uint32_t interval = 1;
+
+  void startWait() {
+    wait = interval;
+    interval = std::min<uint32_t>(2 * interval, 64);
+  }
+};
+
+// What a V6EncoderState keeps for the spin model.
+struct V6SpinState {
+  // The model is kept as long as it describes the clouds as well as the one it was fitted to; it is empty when the
+  // standard predictors are better.
+  V6SpinCandidate chosen;
+  int32_t divisor = 1;  // of all its distances
+  size_t width = 0;     // the cloud size it was fitted (or tried) for
+  size_t height = 0;
+  bool rings = false;  // rows and columns come from the ring field
+  // The predictor of the distances of each chunk of that size, kNotProbed for the chunks that do not use the
+  // model. Not in V6EncoderState::chunks, which follows the size of every cloud.
+  std::vector<uint8_t> predictors;
+  size_t points = 0;                // points of the last cloud coded with it
+  size_t misses = 0;                // and those that were not where it predicted
+  std::optional<double> fit_share;  // share of misses of the cloud it was fitted to
+  // The azimuths of its columns differ from cloud to cloud: they are fitted to each one.
+  bool refit_every_cloud = false;
+  // Fitting the azimuths alone did not help: not again until there is another model, or this one lasts for some clouds.
+  bool refit_failed = false;
+  // A model that is stale, or for another size, is fitted again after `fit.wait` clouds that ask for it, until a model
+  // lasts for some clouds. One that lasted and is stale: at once.
+  bool stale = false;
+  V6Backoff fit;
+  V6Backoff places;     // looking for the places of the rings (see findRingPlaces), after a cloud without any
+  uint32_t clouds = 0;  // in a row, that did not ask for a fit
+  // Standard predictors or model: what was better before is likely to stay so. Compared again after 1, 2, 4...
+  // probes of the choices of the chunks.
+  bool probe = true;  // such a probe was not used yet
+  uint32_t compare_in = 0;
+  uint32_t compare_interval = 1;
+};
 
 // State a PointcloudEncoder keeps between encode() calls with V6: the detected lag, the predictor and mask
 // kind chosen for each chunk and the modes of the integer fields are reused for the next clouds, and probed
@@ -69,40 +121,7 @@ struct V6EncoderState {
   std::vector<ColumnChoice> columns;  // of every field of the cloud; empty: to be chosen
   bool columns_with_model = false;    // chosen for a cloud with the spin model
   std::shared_ptr<V6EncoderScratch> scratch;
-  // The spin model is kept as long as it describes the clouds as well as the one it was fitted to; it is empty
-  // when the standard predictors are better.
-  V6SpinModel spin_model;
-  std::vector<uint8_t> spin_parameters;  // the model as it is stored
-  V6SpinStorage spin_storage;            // and how
-  size_t spin_field = kNoField;          // the integer field that has its distances, if any
-  int32_t spin_divisor = 1;              // of all its distances
-  size_t spin_width = 0;                 // the cloud size it was fitted (or tried) for
-  size_t spin_height = 0;
-  bool spin_rings = false;  // rows and columns come from the ring field
-  // The predictor of the distances of each chunk of that size, kNotProbed for the chunks that do not use the
-  // model. Not in `chunks`, which follows the size of every cloud.
-  std::vector<uint8_t> spin_predictors;
-  size_t spin_points = 0;                // points of the last cloud coded with it
-  size_t spin_misses = 0;                // and those that were not where it predicted
-  std::optional<double> spin_fit_share;  // share of misses of the cloud it was fitted to
-  bool refit_every_cloud =
-      false;  // the azimuths of its columns differ from cloud to cloud: they are fitted to each one
-  // Fitting the azimuths alone did not help: not again until there is another model, or this one lasts for some clouds.
-  bool spin_refit_failed = false;
-  // A model that is stale, or for another size, is fitted again after `spin_fit_wait` clouds that ask for it:
-  // 0 at first, then 1, 2, 4... until a model lasts for some clouds. One that lasted and is stale: at once.
-  bool spin_stale = false;
-  uint32_t spin_fit_wait = 0;
-  uint32_t spin_fit_interval = 1;
-  // Clouds until the places of the rings are looked for again (see findRingPlaces), after a cloud without any.
-  uint32_t spin_places_wait = 0;
-  uint32_t spin_places_interval = 1;
-  uint32_t spin_clouds = 0;  // in a row, that did not ask for a fit
-  // Standard predictors or model: what was better before is likely to stay so. Compared again after 1, 2, 4...
-  // probes of the choices of the chunks.
-  bool spin_probe = true;  // such a probe was not used yet
-  uint32_t spin_compare_in = 0;
-  uint32_t spin_compare_interval = 1;
+  V6SpinState spin;
 };
 
 // What the decoder keeps from chunk to chunk of one cloud.

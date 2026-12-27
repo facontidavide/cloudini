@@ -2318,7 +2318,7 @@ class V6CloudEncoder {
         choice.predictor = choice.planes = choice.spin_planes = ChunkChoice::kNotProbed;
       }
       state_.columns.clear();
-      state_.spin_probe = true;
+      state_.spin.probe = true;
       state_.scratch->adaptive->resetModes();
     } else {
       state_.chunks.resize(chunks_count);
@@ -2337,16 +2337,16 @@ class V6CloudEncoder {
     if (state_.lidar_model == 0) {
       return;
     }
-    state_.spin_stale |= spinModelIsStale();
-    state_.spin_points = state_.spin_misses = 0;
+    state_.spin.stale |= spinModelIsStale();
+    state_.spin.points = state_.spin.misses = 0;
     if (geometry_.resolution[0] != geometry_.resolution[1] || !findSpinGrid(cloud)) {  // the model rotates x into y
       return;
     }
     refitSpinColumns(cloud);
     startSpinCloud(cloud);
-    if (state_.spin_predictors.size() < state_.chunks.size()) {
+    if (state_.spin.predictors.size() < state_.chunks.size()) {
       // A ring grid of the same size can have more points, and so more chunks: compared at the next probe.
-      state_.spin_predictors.resize(state_.chunks.size(), ChunkChoice::kNotProbed);
+      state_.spin.predictors.resize(state_.chunks.size(), ChunkChoice::kNotProbed);
       compareSpinSoon();
     }
     // The lag of a cloud that is not organized is found again from time to time, also when the model stays and no chunk
@@ -2359,59 +2359,58 @@ class V6CloudEncoder {
         state_.lag = detectV6Lag(chunk);
       }
     }
-    state_.spin_points = state_.spin_misses = 0;  // of this cloud, from here on
+    state_.spin.points = state_.spin.misses = 0;  // of this cloud, from here on
   }
 
   // The rows of the cloud are those that the state is for. The highest rings may have no return in this cloud.
   bool hasRowsOfState() const {
-    return state_.spin_rings == (grid_ != nullptr) &&
-           (!grid_ || state_.spin_model.empty() || grid_->places == state_.spin_model.places) &&
-           (grid_ ? spin_height_ <= state_.spin_height : spin_height_ == state_.spin_height);
+    return state_.spin.rings == (grid_ != nullptr) &&
+           (!grid_ || state_.spin.chosen.model.empty() || grid_->places == state_.spin.chosen.model.places) &&
+           (grid_ ? spin_height_ <= state_.spin.height : spin_height_ == state_.spin.height);
   }
 
   // Fits the model, or tries it against the standard predictors, when it is time to.
   void startSpinCloud(const uint8_t* cloud) {
-    const bool same_size = state_.spin_width == spin_width_ && hasRowsOfState();
-    if (same_size && !state_.spin_stale) {
-      if (++state_.spin_clouds >= kSpinSettledClouds) {
-        state_.spin_fit_wait = state_.spin_fit_interval = 1;
-        state_.spin_refit_failed = false;
+    const bool same_size = state_.spin.width == spin_width_ && hasRowsOfState();
+    if (same_size && !state_.spin.stale) {
+      if (++state_.spin.clouds >= kSpinSettledClouds) {
+        state_.spin.fit.wait = state_.spin.fit.interval = 1;
+        state_.spin.refit_failed = false;
       }
     } else {
-      if (same_size && state_.spin_clouds >= kSpinSettledClouds) {
-        state_.spin_fit_wait = 0;  // the sensor changed, after a while
+      if (same_size && state_.spin.clouds >= kSpinSettledClouds) {
+        state_.spin.fit.wait = 0;  // the sensor changed, after a while
       }
-      state_.spin_clouds = 0;
-      if (state_.spin_fit_wait == 0) {
-        state_.spin_width = spin_width_;
-        state_.spin_height = spin_height_;
-        state_.spin_rings = grid_ != nullptr;
-        state_.spin_stale = false;
-        state_.spin_fit_wait = state_.spin_fit_interval;
-        state_.spin_fit_interval = std::min<uint32_t>(2 * state_.spin_fit_interval, 64);
+      state_.spin.clouds = 0;
+      if (state_.spin.fit.wait == 0) {
+        state_.spin.width = spin_width_;
+        state_.spin.height = spin_height_;
+        state_.spin.rings = grid_ != nullptr;
+        state_.spin.stale = false;
+        state_.spin.fit.startWait();
         probeSpin(cloud, /*refit=*/true);
         compareSpinSoon();
-        state_.spin_probe = false;
-        use_spin_ = !state_.spin_model.empty();
+        state_.spin.probe = false;
+        use_spin_ = !state_.spin.chosen.model.empty();
         return;
       }
-      --state_.spin_fit_wait;
+      --state_.spin.fit.wait;
       if (!same_size) {
         return;  // with the standard predictors; the next cloud may be of the size of the model again
       }
     }
-    if (state_.spin_probe && --state_.spin_compare_in == 0) {
-      const bool had_model = !state_.spin_model.empty();
+    if (state_.spin.probe && --state_.spin.compare_in == 0) {
+      const bool had_model = !state_.spin.chosen.model.empty();
       probeSpin(cloud, /*refit=*/!had_model);
-      if (had_model && state_.spin_model.empty()) {  // it was good until now: it may be this cloud only
+      if (had_model && state_.spin.chosen.model.empty()) {  // it was good until now: it may be this cloud only
         compareSpinSoon();
       } else {
-        state_.spin_compare_in = state_.spin_compare_interval;
-        state_.spin_compare_interval = std::min<uint32_t>(2 * state_.spin_compare_interval, 64);
+        state_.spin.compare_in = state_.spin.compare_interval;
+        state_.spin.compare_interval = std::min<uint32_t>(2 * state_.spin.compare_interval, 64);
       }
     }
-    state_.spin_probe = false;
-    use_spin_ = !state_.spin_model.empty();
+    state_.spin.probe = false;
+    use_spin_ = !state_.spin.chosen.model.empty();
   }
 
   // The rows and columns of the model: those of an organized cloud, or, when the cloud is not stored row by row, those
@@ -2444,13 +2443,13 @@ class V6CloudEncoder {
       return organized;
     }
     // When the last fit gave no model, the columns are only for the clouds with another fit: they all may have another
-    // width, so only `spin_fit_wait` tells which.
-    if (state_.spin_rings && state_.spin_model.empty()) {
-      if (state_.spin_fit_wait > 0) {
-        --state_.spin_fit_wait;
+    // width, so only `spin.fit` tells which.
+    if (state_.spin.rings && state_.spin.chosen.model.empty()) {
+      if (state_.spin.fit.wait > 0) {
+        --state_.spin.fit.wait;
         return false;
       }
-      state_.spin_stale = true;
+      state_.spin.stale = true;
     }
     if (!read_rings(points_count_)) {
       return organized;
@@ -2486,22 +2485,21 @@ class V6CloudEncoder {
       }
       return true;
     };
-    const V6SpinModel& model = state_.spin_model;
+    const V6SpinModel& model = state_.spin.chosen.model;
     if ((model.places.size() >= rings && has_columns(model.places, model.back_step)) || has_columns({}, 0)) {
       return true;
     }
-    if (state_.spin_places_wait > 0) {
-      --state_.spin_places_wait;
+    if (state_.spin.places.wait > 0) {
+      --state_.spin.places.wait;
       return false;
     }
     const std::vector<int32_t> places = findRingPlaces({grid.row.data(), points_count_}, rings);
     // The second one for points in the order of their times, see V6RingGrid.
     if (has_columns(places, 0) || has_columns(places, static_cast<int32_t>(rings / 4))) {
-      state_.spin_places_interval = 1;
+      state_.spin.places.interval = 1;
       return true;
     }
-    state_.spin_places_wait = state_.spin_places_interval;
-    state_.spin_places_interval = std::min<uint32_t>(2 * state_.spin_places_interval, 64);
+    state_.spin.places.startWait();
     return false;
   }
 
@@ -2509,14 +2507,14 @@ class V6CloudEncoder {
   // be all that changed: then they are fitted to this cloud and, if that was right, to every next one. A model with a
   // motion is still better than none while it waits for the next whole fit.
   void refitSpinColumns(const uint8_t* cloud) {
-    const bool same_width = state_.spin_width == spin_width_;
-    if (state_.spin_model.empty() || !hasRowsOfState() ||
-        (state_.refit_every_cloud && state_.spin_stale &&
-         !(state_.spin_model.has_motion && state_.spin_fit_wait > 0)) ||
-        (!state_.refit_every_cloud && ((same_width && !state_.spin_stale) || state_.spin_refit_failed))) {
+    const bool same_width = state_.spin.width == spin_width_;
+    if (state_.spin.chosen.model.empty() || !hasRowsOfState() ||
+        (state_.spin.refit_every_cloud && state_.spin.stale &&
+         !(state_.spin.chosen.model.has_motion && state_.spin.fit.wait > 0)) ||
+        (!state_.spin.refit_every_cloud && ((same_width && !state_.spin.stale) || state_.spin.refit_failed))) {
       return;
     }
-    V6SpinModel model = state_.spin_model;
+    V6SpinModel model = state_.spin.chosen.model;
     V6SpinInput input{cloud, info_.point_step, {}, {}, spin_width_, model.rows.size(), {}};
     for (size_t axis = 0; axis < 3; ++axis) {
       input.offset[axis] = geometry_.offset[v6SpinCoordinate(model.axis, axis)];
@@ -2525,39 +2523,38 @@ class V6CloudEncoder {
     if (!RefitV6SpinColumns(input, model, grid_)) {
       return;
     }
-    std::optional<V6EncoderState> before;
-    if (!state_.refit_every_cloud && !same_width) {
-      before = state_;
+    std::optional<V6SpinState> before;
+    if (!state_.spin.refit_every_cloud && !same_width) {
+      before = state_.spin;
     }
-    V6SpinStorage& storage = state_.spin_storage;
+    V6SpinStorage& storage = state_.spin.chosen.storage;
     storage.columns = stepV6SpinColumns(model, kRefitColumnsShift);
     setV6SpinColumns(storage.columns, model);
-    state_.spin_parameters = serializeV6SpinModel(model, storage);
-    state_.spin_model = std::move(model);
-    state_.spin_width = spin_width_;
-    state_.spin_predictors.resize(
-        state_.chunks.size(), state_.spin_predictors.empty() ? ChunkChoice::kNotProbed : state_.spin_predictors.back());
-    if (!state_.refit_every_cloud) {
-      state_.refit_every_cloud = true;
-      state_.spin_points = state_.spin_misses = 0;
+    state_.spin.chosen.parameters = serializeV6SpinModel(model, storage);
+    state_.spin.chosen.model = std::move(model);
+    state_.spin.width = spin_width_;
+    state_.spin.predictors.resize(
+        state_.chunks.size(), state_.spin.predictors.empty() ? ChunkChoice::kNotProbed : state_.spin.predictors.back());
+    if (!state_.spin.refit_every_cloud) {
+      state_.spin.refit_every_cloud = true;
+      state_.spin.points = state_.spin.misses = 0;
       probeSpin(cloud, /*refit=*/false);
       // A few more points are off than after a whole fit. With many more it is another sensor; but not for a model with
       // a motion, which moves the points off the rows of the first cloud: there only the measured size counts.
-      const double share = static_cast<double>(state_.spin_misses) / std::max<double>(1.0, state_.spin_points);
-      const double fit_share = state_.spin_fit_share.value_or(share);
-      state_.refit_every_cloud = !state_.spin_model.empty() &&
-                                 (state_.spin_model.has_motion || share <= std::max(1.5 * fit_share, fit_share + 0.1));
-      state_.spin_stale = !state_.refit_every_cloud;
-      state_.spin_points = state_.spin_misses = 0;
-      if (state_.refit_every_cloud) {
-        state_.spin_fit_share = share;  // what to expect of the next clouds
+      const double share = static_cast<double>(state_.spin.misses) / std::max<double>(1.0, state_.spin.points);
+      const double fit_share = state_.spin.fit_share.value_or(share);
+      state_.spin.refit_every_cloud =
+          !state_.spin.chosen.model.empty() &&
+          (state_.spin.chosen.model.has_motion || share <= std::max(1.5 * fit_share, fit_share + 0.1));
+      state_.spin.stale = !state_.spin.refit_every_cloud;
+      state_.spin.points = state_.spin.misses = 0;
+      if (state_.spin.refit_every_cloud) {
+        state_.spin.fit_share = share;  // what to expect of the next clouds
       }
-      if (state_.spin_stale && before) {            // the next cloud may be of the size of the model again
-        before->chunks = std::move(state_.chunks);  // chosen for this cloud
-        before->lag = state_.lag;
-        state_ = std::move(*before);
+      if (state_.spin.stale && before) {  // the next cloud may be of the size of the model again
+        state_.spin = std::move(*before);
       }
-      state_.spin_refit_failed = !state_.refit_every_cloud;
+      state_.spin.refit_failed = !state_.spin.refit_every_cloud;
     }
   }
 
@@ -2581,12 +2578,11 @@ class V6CloudEncoder {
       state_.columns_with_model = use_spin_;
       state_.columns.clear();
     }
-    size_t linked_field = kNoField;
-    spin_coding_.reset();  // of the chunk before
-    if (use_spin_ && state_.spin_predictors[chunk_index] != ChunkChoice::kNotProbed &&
-        encodeSpin(points, n, chunk_index, out, mark_section, linked_field)) {
-      appendOtherFields(points, n, out, mark_section, linked_field, spin_valid_bits_, state_.lag.value_or(0));
-      return;
+    if (use_spin_ && state_.spin.predictors[chunk_index] != ChunkChoice::kNotProbed) {
+      if (const std::optional<SpinSection> spin = encodeSpin(points, n, chunk_index, out, mark_section)) {
+        appendOtherFields(points, n, out, mark_section, spin->valid_bits, state_.lag.value_or(0), *spin);
+        return;
+      }
     }
     if (choice.predictor == ChunkChoice::kNotProbed) {
       probeChunk(points, n, choice);
@@ -2614,7 +2610,7 @@ class V6CloudEncoder {
         appendStream(streams.data[axis], streams.size[axis], first_plane[axis], out, mark_section);
       }
     }
-    appendOtherFields(points, n, out, mark_section, kNoField, header.valid_bits, header.lag);
+    appendOtherFields(points, n, out, mark_section, header.valid_bits, header.lag, {});
   }
 
  private:
@@ -2632,20 +2628,20 @@ class V6CloudEncoder {
 
   // The next probe compares the model with the standard predictors.
   void compareSpinSoon() {
-    state_.spin_compare_in = 1;
-    state_.spin_compare_interval = 2;
+    state_.spin.compare_in = 1;
+    state_.spin.compare_interval = 2;
   }
 
   // The previous cloud had many more points off the model than the cloud it was fitted to: the sensor changed.
   bool spinModelIsStale() {
-    if (state_.spin_points == 0) {
+    if (state_.spin.points == 0) {
       return false;
     }
-    const double share = static_cast<double>(state_.spin_misses) / static_cast<double>(state_.spin_points);
-    if (!state_.spin_fit_share) {
-      state_.spin_fit_share = share;  // that was the cloud it was fitted to
+    const double share = static_cast<double>(state_.spin.misses) / static_cast<double>(state_.spin.points);
+    if (!state_.spin.fit_share) {
+      state_.spin.fit_share = share;  // that was the cloud it was fitted to
     }
-    return share > std::max(1.5 * *state_.spin_fit_share, *state_.spin_fit_share + 0.02);
+    return share > std::max(1.5 * *state_.spin.fit_share, *state_.spin.fit_share + 0.02);
   }
 
   // Chooses the lag (once per probe) and the predictor of the chunk on its first points, and counts its
@@ -2734,18 +2730,10 @@ class V6CloudEncoder {
     }
   }
 
-  // A model to try, and the integer field that has its distances.
-  struct SpinCandidate {
-    V6SpinModel model;
-    std::vector<uint8_t> parameters;  // the model as it is stored
-    V6SpinStorage storage;
-    size_t field = kNoField;
-  };
-
   // A model fitted to the cloud: with the distances of the integer field `field`, or from the points when it is
   // kNoField.
   // Then there may be others: with the distances as numbers of range steps of the sensor, and both in another frame.
-  std::vector<SpinCandidate> fitSpin(const uint8_t* cloud, size_t field) {
+  std::vector<V6SpinCandidate> fitSpin(const uint8_t* cloud, size_t field) {
     V6SpinInput input{cloud, info_.point_step, geometry_.offset, geometry_.inv_resolution, spin_width_, spin_height_,
                       {}};
     std::vector<int64_t> range;
@@ -2771,13 +2759,13 @@ class V6CloudEncoder {
       range = std::move(row_range);
     }
     input.distance = range;
-    std::vector<SpinCandidate> candidates(4);
-    for (SpinCandidate& candidate : candidates) {
+    std::vector<V6SpinCandidate> candidates(4);
+    for (V6SpinCandidate& candidate : candidates) {
       candidate.field = field;
     }
     FitV6SpinModel(input, candidates[0].model, &candidates[1].model, &candidates[2].model, &candidates[3].model);
-    std::erase_if(candidates, [](const SpinCandidate& candidate) { return candidate.model.empty(); });
-    for (SpinCandidate& candidate : candidates) {
+    std::erase_if(candidates, [](const V6SpinCandidate& candidate) { return candidate.model.empty(); });
+    for (V6SpinCandidate& candidate : candidates) {
       if (grid_) {
         candidate.model.places = grid_->places;
         candidate.model.back_step = grid_->back_step;
@@ -2790,7 +2778,7 @@ class V6CloudEncoder {
   // Stores a fitted model with the parameters that make its table and the corrections smallest, after stage 2 and
   // measured on the first points of each chunk. They become the parameters of the model: the encoder predicts as the
   // decoder will.
-  void chooseSpinStorage(const uint8_t* cloud, SpinCandidate& candidate) {
+  void chooseSpinStorage(const uint8_t* cloud, V6SpinCandidate& candidate) {
     const bool linked = candidate.field != kNoField;
     struct Probe {
       V6ChunkGeometry chunk;
@@ -2864,12 +2852,8 @@ class V6CloudEncoder {
   // Compares the model it has with the standard predictors; or when `refit` one fitted to this cloud: with the
   // distances of the range field, and also with distances from the points if that saves nothing or most points are off.
   void probeSpin(const uint8_t* cloud, bool refit) {
-    SpinCandidate kept;
-    kept.model = std::exchange(state_.spin_model, {});
-    kept.parameters = std::exchange(state_.spin_parameters, {});
-    kept.storage = std::exchange(state_.spin_storage, {});
-    kept.field = std::exchange(state_.spin_field, kNoField);
-    state_.spin_predictors.assign(state_.chunks.size(), ChunkChoice::kNotProbed);
+    V6SpinCandidate kept = std::exchange(state_.spin.chosen, {});
+    state_.spin.predictors.assign(state_.chunks.size(), ChunkChoice::kNotProbed);
     state_.scratch->spin.planes = false;  // the last chunk may have left it on: the trials compare the plain streams
     standard_sizes_.assign(state_.chunks.size(), 0);
     double saved = 0.0;
@@ -2877,15 +2861,15 @@ class V6CloudEncoder {
       compareSpin(cloud, kept, saved, /*only_candidate=*/true);
       return;
     }
-    state_.spin_fit_share.reset();
-    state_.refit_every_cloud = state_.spin_refit_failed = false;  // of the model before
+    state_.spin.fit_share.reset();
+    state_.spin.refit_every_cloud = state_.spin.refit_failed = false;  // of the model before
     const size_t range_field = state_.lidar_model >= 2 ? range_field_ : kNoField;
     for (const size_t field : {range_field, kNoField}) {
-      for (SpinCandidate& candidate : fitSpin(cloud, field)) {
+      for (V6SpinCandidate& candidate : fitSpin(cloud, field)) {
         compareSpin(cloud, candidate, saved, /*only_candidate=*/false);
       }
       // A model of a moving sensor, or away from the origin, may do better without the field.
-      const bool most_are_off = 2 * state_.spin_misses > state_.spin_points;
+      const bool most_are_off = 2 * state_.spin.misses > state_.spin.points;
       if ((saved > 0.0 && !most_are_off) || range_field == kNoField) {
         return;
       }
@@ -2927,7 +2911,7 @@ class V6CloudEncoder {
   // the corrections are nearly all the same byte, a whole byte each before it. A chunk uses the model when it
   // saves at least 10%, the cloud when that also pays for the parameters and saves more than `best_saved` bytes: the
   // model is then the one of the state, and `best_saved` what it saves: at least that when it is the only candidate.
-  void compareSpin(const uint8_t* cloud, SpinCandidate& candidate, double& best_saved, bool only_candidate) {
+  void compareSpin(const uint8_t* cloud, V6SpinCandidate& candidate, double& best_saved, bool only_candidate) {
     V6EncoderScratch& scratch = *state_.scratch;
     V6ChunkGeometry& chunk = scratch.chunk;
     double saved = -static_cast<double>(compressedSize(candidate.parameters));
@@ -2962,8 +2946,8 @@ class V6CloudEncoder {
       if (linked) {
         divisor = std::gcd(divisor, divideV6SpinDistances(chunk, 0, scratch.spin));
       }
-      state_.spin_points += scratch.spin.size[1];
-      state_.spin_misses += scratch.spin.misses;
+      state_.spin.points += scratch.spin.size[1];
+      state_.spin.misses += scratch.spin.misses;
       V6Predictor predictor = chooseV6SpinPredictor(chunk, *state_.lag, scratch.spin);
       size_t added = std::numeric_limits<size_t>::max();  // by the distances to the "range" field that is coded anyway
       size_t field_section = linked ? deltaSectionSize(scratch.spin.field) : 0;  // what linking the field saves
@@ -3006,12 +2990,9 @@ class V6CloudEncoder {
       return;
     }
     best_saved = saved;
-    state_.spin_model = std::move(candidate.model);
-    state_.spin_parameters = std::move(candidate.parameters);
-    state_.spin_storage = std::move(candidate.storage);
-    state_.spin_field = candidate.field;
-    state_.spin_divisor = static_cast<int32_t>(std::max<int64_t>(divisor, 1));
-    state_.spin_predictors = std::move(predictors);
+    state_.spin.chosen = std::move(candidate);
+    state_.spin.divisor = static_cast<int32_t>(std::max<int64_t>(divisor, 1));
+    state_.spin.predictors = std::move(predictors);
   }
 
   // Size after stage 2 of the delta-varint section of an integer field: what linking it saves.
@@ -3026,32 +3007,39 @@ class V6CloudEncoder {
     return compressedSize({section.data(), size});
   }
 
-  // Appends the geometry section of a chunk coded with the spin model. False, with nothing appended, when the model
+  // What the other sections of a chunk depend on of its spin section.
+  struct SpinSection {
+    size_t linked_field = kNoField;  // the integer field that it also codes, if any
+    size_t ring_field = kNoField;    // likewise, with the rings
+    std::span<const uint8_t> valid_bits;
+    std::optional<uint8_t> coding;  // of its distances, as that of a column section, when they are no field
+  };
+
+  // Appends the geometry section of a chunk coded with the spin model. Empty, with nothing appended, when the model
   // cannot code the chunk, or no longer describes it: the chunk then keeps the standard predictors until the model
-  // is compared or fitted again. `linked_field` is the integer field that the section also codes, if any.
-  bool encodeSpin(
-      const uint8_t* points, size_t n, size_t chunk_index, BufferView& out, const std::function<void()>& mark_section,
-      size_t& linked_field) {
+  // is compared or fitted again.
+  std::optional<SpinSection> encodeSpin(
+      const uint8_t* points, size_t n, size_t chunk_index, BufferView& out, const std::function<void()>& mark_section) {
     const size_t first = chunk_index * points_per_chunk_;
     ChunkChoice& choice = state_.chunks[chunk_index];
-    uint8_t& predictor = state_.spin_predictors[chunk_index];
+    uint8_t& predictor = state_.spin.predictors[chunk_index];
     const auto leave_model = [&] {
       predictor = ChunkChoice::kNotProbed;
       compareSpinSoon();
-      return false;
+      return std::nullopt;
     };
     V6EncoderScratch& scratch = *state_.scratch;
-    const std::vector<uint8_t>& parameters = state_.spin_parameters;
+    const std::vector<uint8_t>& parameters = state_.spin.chosen.parameters;
     // The streams take at most 5 bytes per value and the correction byte, 21 per point, out of the 30 that
     // MaxCompressedSize counts for x, y, z: the parameters must fit in the rest.
     if (!spin_model_written_ && parameters.size() > 8 * n) {
-      return false;
+      return std::nullopt;
     }
     V6GeometryHeader header;
     header.mode = V6GeometryMode::Spin;
     header.lag = state_.lag.value_or(0);
     header.predictor = usableV6Predictor(static_cast<V6Predictor>(predictor), header.lag, n);
-    bool linked = state_.spin_field != kNoField;
+    bool linked = state_.spin.chosen.field != kNoField;
     bool coded = false;
     const bool probe_planes = choice.spin_planes == ChunkChoice::kNotProbed;
     scratch.spin.planes = !probe_planes && choice.spin_planes != 0;
@@ -3061,8 +3049,8 @@ class V6CloudEncoder {
       header.mask = static_cast<V6MaskKind>(choice.mask);
       scratch.mask_bits.assign((n + 7) / 8, 0);
       coded = encodeV6SpinBlocks(
-          geometry_, points, info_.point_step, n, first, state_.spin_model, grid_,
-          linked ? &info_.fields[state_.spin_field] : nullptr, state_.spin_divisor, header.predictor, header.lag,
+          geometry_, points, info_.point_step, n, first, state_.spin.chosen.model, grid_,
+          linked ? &info_.fields[state_.spin.chosen.field] : nullptr, state_.spin.divisor, header.predictor, header.lag,
           scratch.spin, scratch.mask_bits.data(), header.mask);
     }
 #endif
@@ -3073,18 +3061,18 @@ class V6CloudEncoder {
         return leave_model();
       }
       if (linked) {
-        readV6IntColumn(points, info_.point_step, info_.fields[state_.spin_field], n, scratch.spin.field);
-        linked = areV6Distances(scratch.chunk, scratch.spin.field, state_.spin_model);
+        readV6IntColumn(points, info_.point_step, info_.fields[state_.spin.chosen.field], n, scratch.spin.field);
+        linked = areV6Distances(scratch.chunk, scratch.spin.field, state_.spin.chosen.model);
       }
       if (!codeV6SpinCorrections(
-              geometry_, points, info_.point_step, scratch.chunk, first, state_.spin_model, grid_, linked,
+              geometry_, points, info_.point_step, scratch.chunk, first, state_.spin.chosen.model, grid_, linked,
               scratch.spin)) {
         return leave_model();
       }
       if (linked) {
-        const int64_t divisor = divideV6SpinDistances(scratch.chunk, state_.spin_divisor, scratch.spin);
-        if (divisor != state_.spin_divisor) {
-          state_.spin_divisor = static_cast<int32_t>(divisor);
+        const int64_t divisor = divideV6SpinDistances(scratch.chunk, state_.spin.divisor, scratch.spin);
+        if (divisor != state_.spin.divisor) {
+          state_.spin.divisor = static_cast<int32_t>(divisor);
           compareSpinSoon();  // which finds it again: these may be a few odd values
         }
       }
@@ -3096,21 +3084,25 @@ class V6CloudEncoder {
       choice.mask = static_cast<uint8_t>(header.mask);  // for the block coder of the next cloud
     }
     header.valid_bits = scratch.mask_bits;
-    spin_valid_bits_ = header.mask == V6MaskKind::None ? std::span<const uint8_t>{} : header.valid_bits;
-    state_.spin_points += scratch.spin.size[1];
-    state_.spin_misses += scratch.spin.misses;
+    state_.spin.points += scratch.spin.size[1];
+    state_.spin.misses += scratch.spin.misses;
     // More than half of the points that the model was fitted to predict are now off, and by more than a step (more
     // than a byte per point of escaped corrections): not the sensor position it was fitted to.
     const auto valid = static_cast<double>(scratch.spin.size[1]);
-    if (state_.spin_fit_share &&
-        static_cast<double>(scratch.spin.misses) > 0.5 * (1.0 + *state_.spin_fit_share) * valid &&
+    if (state_.spin.fit_share &&
+        static_cast<double>(scratch.spin.misses) > 0.5 * (1.0 + *state_.spin.fit_share) * valid &&
         scratch.spin.size[2] > scratch.spin.size[1]) {
       return leave_model();
     }
     if (scratch.spin.size[1] == 0) {  // no points: the model, which stays, would be stored for nothing
-      return false;
+      return std::nullopt;
     }
-    linked_field = linked ? state_.spin_field : kNoField;
+    SpinSection section;
+    section.linked_field = linked ? state_.spin.chosen.field : kNoField;
+    section.ring_field = grid_ ? ring_field_ : kNoField;
+    if (header.mask != V6MaskKind::None) {
+      section.valid_bits = header.valid_bits;
+    }
     size_t first_plane = scratch.spin.first_plane;
     if (first_plane == 0 && (probe_planes || choice.spin_planes != 0)) {
       first_plane = splitStream(scratch.spin.data[0], scratch.spin.size[0], probe_planes);
@@ -3119,14 +3111,14 @@ class V6CloudEncoder {
       choice.spin_planes = first_plane != 0;
     }
     if (!linked) {
-      spin_coding_ = static_cast<uint8_t>(
+      section.coding = static_cast<uint8_t>(
           static_cast<uint8_t>(header.predictor) | (header.mask != V6MaskKind::None ? kColumnValidOnly : 0) |
           (first_plane != 0 ? kColumnPlanes : 0));
     }
     appendV6GeometryHeader(header, info_.version, out);
-    appendByte(out, linked ? static_cast<uint8_t>(state_.spin_field + 1) : 0);
+    appendByte(out, linked ? static_cast<uint8_t>(state_.spin.chosen.field + 1) : 0);
     if (linked) {
-      appendUVarint(static_cast<uint64_t>(state_.spin_divisor), out);
+      appendUVarint(static_cast<uint64_t>(state_.spin.divisor), out);
     }
     appendByte(
         out, static_cast<uint8_t>(
@@ -3145,7 +3137,7 @@ class V6CloudEncoder {
       mark_section();
       appendStream(scratch.spin.data[k], scratch.spin.size[k], k == 0 ? first_plane : 0, out, mark_section);
     }
-    return true;
+    return section;
   }
 
   // The validity bits of a quantized chunk of n points; empty without a mask.
@@ -3212,30 +3204,27 @@ class V6CloudEncoder {
     mark_section();
     appendBytes(out, scratch.column_stream.data(), size);
     mark_section();
-    rings_written_ = true;
   }
 
   // Every other non-integer field in its own column, then the integer fields as V5 adaptive sections, except
-  // for field `linked_field` and that of the rings; with version 7, the fields that are smaller so in column sections.
-  // The decoder uses for these the lag in the header of the chunk, `lag`: 0 for raw geometry.
+  // for those that the spin section `spin` codes, if the chunk has one; with version 7, the fields that are smaller so
+  // in column sections. The decoder uses for these the lag in the header of the chunk, `lag`: 0 for raw geometry.
   void appendOtherFields(
-      const uint8_t* points, size_t n, BufferView& out, const std::function<void()>& mark_section, size_t linked_field,
-      std::span<const uint8_t> valid_bits, size_t lag) {
+      const uint8_t* points, size_t n, BufferView& out, const std::function<void()>& mark_section,
+      std::span<const uint8_t> valid_bits, size_t lag, const SpinSection& spin) {
     V6EncoderScratch& scratch = *state_.scratch;
     std::vector<uint8_t>& skip = scratch.skip_fields;
     skip.assign(info_.fields.size(), 0);
-    if (linked_field != kNoField) {
-      skip[linked_field] = 1;
-    }
-    if (rings_written_) {
-      skip[ring_field_] = 1;
-      rings_written_ = false;
+    for (const size_t field : {spin.linked_field, spin.ring_field}) {
+      if (field != kNoField) {
+        skip[field] = 1;
+      }
     }
     uint64_t listed = 0;
     if (info_.version >= 7) {
       const bool choose = state_.columns.empty();
       if (choose) {
-        chooseColumns(linked_field);
+        chooseColumns(spin.linked_field);
       }
       unpackValidBits(valid_bits, n);
       for (size_t index = kV6GeometryFields; index < std::min(info_.fields.size(), kMaxListedFields); ++index) {
@@ -3243,8 +3232,8 @@ class V6CloudEncoder {
             readV7Column(info_.fields[index], points, info_.point_step, n, scratch.columns[index].ensure(n))) {
           skip[index] = 1;
           listed |= uint64_t{1} << (index - kV6GeometryFields);
-          if (choose && spin_coding_ && SizeOf(info_.fields[index].type) == 4) {
-            compareWithDistances(index, points, n);
+          if (choose && spin.coding && SizeOf(info_.fields[index].type) == 4) {
+            compareWithDistances(index, points, n, *spin.coding);
           }
         }
       }
@@ -3269,7 +3258,7 @@ class V6CloudEncoder {
     scratch.adaptive->encodeChunk(points, info_.point_step, n, info_.compression_opt, out, mark_section, skip);
     for (size_t index = kV6GeometryFields; listed != 0; ++index, listed >>= 1) {
       if (listed & 1) {
-        appendColumn(index, n, lag, out, mark_section);
+        appendColumn(index, n, lag, spin.coding, out, mark_section);
       }
     }
   }
@@ -3283,12 +3272,14 @@ class V6CloudEncoder {
     }
   }
 
-  // The section of field `index`, whose values are in the scratch.
-  void appendColumn(size_t index, size_t n, size_t lag, BufferView& out, const std::function<void()>& mark_section) {
+  // The section of field `index`, whose values are in the scratch. `distance_coding` is SpinSection::coding.
+  void appendColumn(
+      size_t index, size_t n, size_t lag, std::optional<uint8_t> distance_coding, BufferView& out,
+      const std::function<void()>& mark_section) {
     V6EncoderScratch& scratch = *state_.scratch;
     const V6EncoderState::ColumnChoice& choice = state_.columns[index];
     int32_t* const values = scratch.columns[index].data();
-    uint8_t coding = choice.as_distances && spin_coding_ ? *spin_coding_ : choice.coding;
+    uint8_t coding = choice.as_distances ? distance_coding.value_or(choice.coding) : choice.coding;
     const V6Predictor predictor = usableV6Predictor(static_cast<V6Predictor>(coding & kColumnPredictor), lag, n);
     coding = static_cast<uint8_t>((coding & ~kColumnPredictor) | static_cast<uint8_t>(predictor));
     const uint8_t* valid = nullptr;
@@ -3317,7 +3308,7 @@ class V6CloudEncoder {
 
   // A field with the distances of the spin model, but not linked to it (level 1), has nearly the same residuals when it
   // is coded in the same way: stage 2 finds them in the stream of the distances.
-  void compareWithDistances(size_t index, const uint8_t* points, size_t n) {
+  void compareWithDistances(size_t index, const uint8_t* points, size_t n, uint8_t distance_coding) {
     V6EncoderScratch& scratch = *state_.scratch;
     V6EncoderState::ColumnChoice& choice = state_.columns[index];
     int32_t* const values = scratch.columns[index].data();
@@ -3336,7 +3327,7 @@ class V6CloudEncoder {
       readV7Column(info_.fields[index], points, info_.point_step, n, values);  // as they were
       return sizeAfterDistances({scratch.column_stream.data(), size});
     };
-    choice.as_distances = size_after_distances(*spin_coding_) <= size_after_distances(choice.coding);
+    choice.as_distances = size_after_distances(distance_coding) <= size_after_distances(choice.coding);
   }
 
   // Chooses the fields that have a column section, and its coding, on some rows of the cloud: where it is
@@ -3430,16 +3421,12 @@ class V6CloudEncoder {
   const size_t ring_field_;   // with the ring of the points, or kNoField
   const size_t range_field_;  // an integer field that may hold the distances of the model, or kNoField
   const uint8_t* cloud_ = nullptr;
-  std::span<const uint8_t> spin_valid_bits_;  // of the chunk just coded with the model
-  // The coding of the distances of this chunk, as that of a column section, when they are no field.
-  std::optional<uint8_t> spin_coding_;
   std::vector<size_t> standard_sizes_;  // probeSpin: of x, y, z of each chunk with the standard predictors, 0: unknown
   bool columns_are_stale_ = false;
   bool use_spin_ = false;
   V6RingGrid* grid_ = nullptr;  // of the points in the model, null when they are stored row by row
   size_t spin_width_ = 0;       // of the model of this cloud
   size_t spin_height_ = 0;
-  bool rings_written_ = false;       // in the spin section of the chunk
   bool spin_model_written_ = false;  // in a chunk of this cloud
   // non-integer fields after x, y, z in field order: a float column (null encoder) or a V4 field encoder
   std::vector<std::pair<size_t, std::unique_ptr<FieldEncoder>>> regular_;

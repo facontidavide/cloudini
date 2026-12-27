@@ -381,12 +381,38 @@ std::vector<uint8_t> withoutStage2(const std::vector<uint8_t>& encoded) {
   return out;
 }
 
+// Switches g_block_decoders or g_block_encoders on or off in a scope; they are on elsewhere.
+class BlockSwitch {
+ public:
+  BlockSwitch(bool& blocks, bool on) : blocks_(blocks) {
+    blocks_ = on;
+  }
+  ~BlockSwitch() {
+    blocks_ = true;
+  }
+  BlockSwitch(const BlockSwitch&) = delete;
+  BlockSwitch& operator=(const BlockSwitch&) = delete;
+
+ private:
+  bool& blocks_;
+};
+
+// `decode_cloud` throws with the block decoders and with the per-value ones.
+template <typename F>
+void expectBothThrow(F&& decode_cloud, const std::string& what) {
+  for (const bool blocks : {true, false}) {
+    const BlockSwitch use(detail::g_block_decoders, blocks);
+    EXPECT_THROW(decode_cloud(), std::runtime_error) << what << " blocks " << blocks;
+  }
+}
+
 // The bytes of `encode_cloud` with the block coder of the spin model, which must be those of the scalar one.
 template <typename F>
 std::vector<uint8_t> encodeBothWays(F&& encode_cloud) {
-  detail::g_block_encoders = false;
-  const std::vector<uint8_t> scalar = encode_cloud();
-  detail::g_block_encoders = true;
+  const std::vector<uint8_t> scalar = [&] {
+    const BlockSwitch use(detail::g_block_encoders, false);
+    return encode_cloud();
+  }();
   std::vector<uint8_t> blocks = encode_cloud();
   EXPECT_EQ(blocks, scalar);
   return blocks;
@@ -394,9 +420,10 @@ std::vector<uint8_t> encodeBothWays(F&& encode_cloud) {
 
 // The cloud from the block decoders, which must be the one of the per-value decoders.
 std::vector<uint8_t> decodeBothWays(const std::vector<uint8_t>& encoded) {
-  detail::g_block_decoders = false;
-  const std::vector<uint8_t> per_value = decode(encoded);
-  detail::g_block_decoders = true;
+  const std::vector<uint8_t> per_value = [&] {
+    const BlockSwitch use(detail::g_block_decoders, false);
+    return decode(encoded);
+  }();
   std::vector<uint8_t> blocks = decode(encoded);
   EXPECT_EQ(blocks, per_value);
   return blocks;
@@ -773,13 +800,7 @@ TEST(V6, SpinModelRangesWithACommonDivisor) {
   const auto encoded = encode(info, points.data(), bytes, 2);
   const size_t at = encoded.size() - payload(encoded).size() + section + 1;
   ASSERT_EQ(encoded[at], 8);
-  const auto throws = [](const std::vector<uint8_t>& message) {
-    for (const bool blocks : {true, false}) {
-      detail::g_block_decoders = blocks;
-      EXPECT_THROW(decode(message), std::runtime_error) << blocks;
-    }
-    detail::g_block_decoders = true;
-  };
+  const auto throws = [](const std::vector<uint8_t>& message) { expectBothThrow([&] { decode(message); }, "divisor"); };
   for (const std::vector<uint8_t>& divisor : std::vector<std::vector<uint8_t>>{
            {0}, {127}, {0x80, 0x80, 0x80, 0x02}, {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01}}) {
     auto message = encoded;
@@ -857,12 +878,11 @@ TEST(V6, SpinModelFarPointsInAnotherLayout) {
         }
       }
       for (const bool blocks : {true, false}) {
-        detail::g_block_decoders = blocks;
+        const BlockSwitch use(detail::g_block_decoders, blocks);
         std::vector<uint8_t> out(bytes, 0xAB);
         PointcloudDecoder().decode(partial, view, BufferView(out.data(), out.size()));
         EXPECT_EQ(out, expected) << "blocks " << blocks << " without field " << skipped[0];
       }
-      detail::g_block_decoders = true;
     }
   }
 }
@@ -986,7 +1006,7 @@ TEST(V6, SpinModelAtItsLimitsThroughTheDecoder) {
 
         const auto info = makeInfo(fields, kWidth, kHeight, sizeof(Point), 7, CompressionOption::NONE);
         for (const bool blocks : {true, false}) {
-          g_block_decoders = blocks;
+          const BlockSwitch use(g_block_decoders, blocks);
           std::vector<Point> out(kCount);
           PointcloudDecoder().decode(
               info, ConstBufferView(chunk.data(), chunk.size()),
@@ -998,7 +1018,6 @@ TEST(V6, SpinModelAtItsLimitsThroughTheDecoder) {
             ASSERT_EQ(out[i].range, expected[i].range) << i << " blocks " << blocks;
           }
         }
-        g_block_decoders = true;
       }
     }
   }
@@ -1075,9 +1094,10 @@ TEST(V6, BytePlanes) {
       detail::ScratchArray<uint8_t> spare;
       std::vector<uint8_t> planes(stream.size() + 8), scalar(stream.size() + 8);
       const size_t first = detail::splitVarintPlanes(stream.data(), stream.size(), planes.data(), spare);
-      detail::g_block_encoders = false;
-      ASSERT_EQ(detail::splitVarintPlanes(stream.data(), stream.size(), scalar.data(), spare), first);
-      detail::g_block_encoders = true;
+      {
+        const BlockSwitch use(detail::g_block_encoders, false);
+        ASSERT_EQ(detail::splitVarintPlanes(stream.data(), stream.size(), scalar.data(), spare), first);
+      }
       ASSERT_EQ(first, fits ? count : 0) << count << " " << bits;
       if (!fits || count == 0) {
         continue;
@@ -1217,7 +1237,7 @@ TEST(V6, ColumnSectionsThroughTheDecoder) {
           return out;
         };
         for (const bool blocks : {true, false}) {
-          detail::g_block_decoders = blocks;
+          const BlockSwitch use(detail::g_block_decoders, blocks);
           const auto out = decodes(chunk);
           for (size_t i = 0; i < n; ++i) {
             ASSERT_EQ(out[i], points[i]) << i << " blocks " << blocks;
@@ -1229,7 +1249,6 @@ TEST(V6, ColumnSectionsThroughTheDecoder) {
           malformed.push_back(1);
           EXPECT_THROW(decodes(malformed), std::runtime_error);
         }
-        detail::g_block_decoders = true;
       }
     }
   }
@@ -1381,11 +1400,7 @@ TEST(V6, SpinModelLinkedFieldThatOverlaps) {
   std::vector<uint8_t> out;
   for (const uint32_t offset : {5u, 11u, 0u}) {
     header.fields[3].offset = offset;
-    for (const bool blocks : {true, false}) {
-      detail::g_block_decoders = blocks;
-      EXPECT_THROW(PointcloudDecoder().decode(header, view, out), std::runtime_error) << offset;
-    }
-    detail::g_block_decoders = true;
+    expectBothThrow([&] { PointcloudDecoder().decode(header, view, out); }, "offset " + std::to_string(offset));
   }
 }
 
@@ -2023,14 +2038,14 @@ TEST(V6, SpinModelStateOfAStream) {
     for (int k = 0; k < 10; ++k) {
       encode_next(turned(1024, 0.0f, 0.0f));
     }
-    const auto before = state.spin_model.cos;
+    const auto before = state.spin.chosen.model.cos;
     ASSERT_EQ(before.size(), 1024);
     encode_next(turned(900, 0.0f, 0.2f));
-    EXPECT_EQ(state.spin_model.cos, before);
-    EXPECT_EQ(state.spin_width, 1024);
+    EXPECT_EQ(state.spin.chosen.model.cos, before);
+    EXPECT_EQ(state.spin.width, 1024);
     encode_next(turned(1024, 0.0f, 0.0f));
-    EXPECT_EQ(state.spin_model.cos, before);
-    EXPECT_FALSE(state.refit_every_cloud);
+    EXPECT_EQ(state.spin.chosen.model.cos, before);
+    EXPECT_FALSE(state.spin.refit_every_cloud);
   }
   {
     SCOPED_TRACE("azimuths that move, then another sensor that does not");
@@ -2039,12 +2054,12 @@ TEST(V6, SpinModelStateOfAStream) {
     for (int k = 0; k < 12; ++k) {
       encode_next(turned(1024, 0.5f * float(k), 0.0f));
     }
-    EXPECT_TRUE(state.refit_every_cloud);
+    EXPECT_TRUE(state.spin.refit_every_cloud);
     for (int k = 0; k < 12; ++k) {
       encode_next(turned(1024, 0.0f, 0.2f));
     }
-    EXPECT_FALSE(state.spin_model.empty());
-    EXPECT_FALSE(state.refit_every_cloud);
+    EXPECT_FALSE(state.spin.chosen.model.empty());
+    EXPECT_FALSE(state.spin.refit_every_cloud);
   }
   {
     SCOPED_TRACE("more noise twice: the azimuths alone are fitted at most once for each model");
@@ -2059,12 +2074,12 @@ TEST(V6, SpinModelStateOfAStream) {
           p.z += (rng() & 1) != 0 ? 0.01f : -0.01f;
         }
       }
-      const auto columns = state.spin_model.cos;
-      const uint32_t interval = state.spin_fit_interval;
+      const auto columns = state.spin.chosen.model.cos;
+      const uint32_t interval = state.spin.fit.interval;
       encode_next(points);
-      const bool fitted = state.spin_fit_interval > interval;
+      const bool fitted = state.spin.fit.interval > interval;
       fits += fitted;
-      others += !fitted && state.spin_model.cos != columns && !state.spin_model.empty();
+      others += !fitted && state.spin.chosen.model.cos != columns && !state.spin.chosen.model.empty();
     }
     EXPECT_GE(fits, 3);
     EXPECT_GE(others, 1);
@@ -2285,11 +2300,7 @@ TEST(V6, SpinModelWithMalformedPlacesThrows) {
   const auto expect_throws = [&](size_t where, uint8_t value) {
     auto changed = encoded;
     changed[where] = value;
-    for (const bool blocks : {true, false}) {
-      detail::g_block_decoders = blocks;
-      EXPECT_THROW(decode(changed), std::runtime_error) << where - at << " " << int(value);
-    }
-    detail::g_block_decoders = true;
+    expectBothThrow([&] { decode(changed); }, std::to_string(where - at) + " " + std::to_string(value));
   };
   expect_throws(at, 32);
   expect_throws(at, 255);
@@ -2355,8 +2366,7 @@ TEST(V6, SpinModelWithFieldsThatOverlap) {
         auto changed = header;
         changed.fields[field].offset = offset;
         std::vector<uint8_t> out;
-        detail::g_block_decoders = blocks;
-        const auto restore = std::shared_ptr<void>(nullptr, [](void*) { detail::g_block_decoders = true; });
+        const BlockSwitch use(detail::g_block_decoders, blocks);
         PointcloudDecoder().decode(changed, view, out);
         return out;
       };
@@ -2784,11 +2794,7 @@ TEST(V6, SpinSectionWithMalformedRingsThrows) {
   const auto expect_throws = [&](size_t at, std::initializer_list<uint8_t> values) {
     auto changed = encoded;
     std::copy(values.begin(), values.end(), changed.begin() + std::ptrdiff_t(at));
-    for (const bool blocks : {true, false}) {
-      detail::g_block_decoders = blocks;
-      EXPECT_THROW(decode(changed), std::runtime_error) << at - flags << " " << int(*values.begin());
-    }
-    detail::g_block_decoders = true;
+    expectBothThrow([&] { decode(changed); }, std::to_string(at - flags) + " " + std::to_string(*values.begin()));
   };
   for (const uint8_t field : {0, 1, 3, 8, 255}) {
     expect_throws(flags + 1, {field});
@@ -2812,11 +2818,7 @@ TEST(V6, SpinSectionWithLagZeroThrows) {
   encoded[mode + 3] = 0;
   for (const uint8_t predictor : {1, 2}) {  // LagK, Median
     encoded[mode + 1] = predictor;
-    for (const bool blocks : {true, false}) {
-      detail::g_block_decoders = blocks;
-      EXPECT_THROW(decode(encoded), std::runtime_error);
-    }
-    detail::g_block_decoders = true;
+    expectBothThrow([&] { decode(encoded); }, "predictor " + std::to_string(predictor));
   }
 }
 
@@ -2832,11 +2834,7 @@ TEST(V6, GeometryWithLagZeroThrows) {
   encoded[mode + 3] = 0;
   for (const uint8_t predictor : {1, 2}) {  // LagK, Median
     encoded[mode + 1] = predictor;
-    for (const bool blocks : {true, false}) {
-      detail::g_block_decoders = blocks;
-      EXPECT_THROW(decode(encoded), std::runtime_error) << int(predictor) << " blocks " << blocks;
-    }
-    detail::g_block_decoders = true;
+    expectBothThrow([&] { decode(encoded); }, "predictor " + std::to_string(predictor));
   }
 }
 
@@ -4180,7 +4178,7 @@ TEST(V6, MutatedPayloadsNeverCrash) {
             }
           }
           const auto decodes = [&](std::vector<uint8_t>& points, bool block_decoders) {
-            detail::g_block_decoders = block_decoders;
+            const BlockSwitch use(detail::g_block_decoders, block_decoders);
             std::fill(points.begin(), points.end(), uint8_t{0xAB});
             ConstBufferView payload(msg.data() + body, msg.size() - body);
             try {
@@ -4192,7 +4190,6 @@ TEST(V6, MutatedPayloadsNeverCrash) {
           };
           const bool ok = decodes(out, true);
           const bool ok_per_value = decodes(out_per_value, false);
-          detail::g_block_decoders = true;
           ASSERT_EQ(ok, ok_per_value) << "version " << int(version) << " " << int(stage2) << " iteration " << it;
           ASSERT_TRUE(!ok || out == out_per_value) << "version " << int(version) << " iteration " << it;
           ASSERT_TRUE(ok || it > 0) << "version " << int(version);
