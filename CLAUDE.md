@@ -175,8 +175,8 @@ ros2 run cloudini_ros test_direct_publisher --ros-args \
 ./build_release/tools/cloudini_rosbag_converter -c -y -f DATA/my_bag/my_bag_0.mcap
 
 # Convert with --viz: visualization-oriented lossy preprocessing
-# (drop NaN points, voxel-dedupe at xyz resolution, quantize FLOAT64 to 1us).
-# Roughly halves output size on real LIDAR with stage-2 ZSTD.
+# (drop NaN points and voxel-dedupe at xyz resolution, when that makes the output smaller;
+# quantize FLOAT64 to 1us).
 ./build_release/tools/cloudini_rosbag_converter -c -y --viz -f DATA/my_bag/
 
 # Default: V6, resolutions refined to the data of each cloud (integer-valued
@@ -202,6 +202,12 @@ message before encoding:
    order-preserving — first occurrence of each voxel wins.
 3. Quantize FLOAT64 fields without an explicit resolution to 1µs (typically
    per-point timestamps stored as seconds-since-epoch).
+
+1 and 2 are applied together, and only when they make the output smaller: removing points from a complete grid
+(rows of an organized cloud, firings of a fixed number of lasers) breaks the period that V6 predicts from, which
+can cost more than the points (nuScenes: +27%). The decision encodes a sample of the cloud with and without the
+points; the tools take it every 16 clouds per topic (`VizPreprocessingState`). Otherwise the cloud keeps all its
+points (NaN and duplicates included), its width and its height.
 
 The wire format is the selected version (V6 by default), so any Cloudini decoder
 of that version reads it without changes. The flag is for compression workflows where the
