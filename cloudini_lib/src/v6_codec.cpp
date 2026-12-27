@@ -28,6 +28,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -149,6 +150,15 @@ constexpr bool v6UsesLag(V6Predictor p) {
   return p == V6Predictor::LagK || p == V6Predictor::Median;
 }
 
+// The predictors in the order in which they are tried: a later one must be better.
+constexpr V6Predictor kV6Predictors[] = {
+    V6Predictor::Previous, V6Predictor::SecondOrder, V6Predictor::LagK, V6Predictor::Median};
+
+// The predictor, or Previous when the lag does not fit n points.
+constexpr V6Predictor usableV6Predictor(V6Predictor predictor, size_t lag, size_t n) {
+  return v6UsesLag(predictor) && (lag < 2 || lag + 1 >= n) ? V6Predictor::Previous : predictor;
+}
+
 constexpr auto kNoPrediction = static_cast<V6Predictor>(0xFF);  // not stored: for columns of residuals
 
 constexpr size_t kV6GeometryFields = 3;
@@ -216,6 +226,11 @@ bool isV7RingField(const EncodingInfo& info, size_t index) {
   const FieldType type = info.fields[index].type;
   return index >= kV6GeometryFields &&
          ((type >= FieldType::INT8 && type <= FieldType::UINT32) || isV6FloatColumn(info, index));
+}
+
+// The fields that can have the distances of a spin section.
+bool isV7RangeField(const EncodingInfo& info, size_t index) {
+  return IsAdaptiveIntType(info.fields[index].type);
 }
 
 // The fields after x, y, z that are not V5 adaptive integer sections: float columns and V4-coded fields.
@@ -418,6 +433,19 @@ decltype(auto) withV6Predictor(V6Predictor predictor, F&& f) {
       return f(std::integral_constant<V6Predictor, V6Predictor::Median>{});
     default:
       return f(std::integral_constant<V6Predictor, V6Predictor::SecondOrder>{});
+  }
+}
+
+// The same for the mask kind.
+template <typename F>
+decltype(auto) withV6Mask(V6MaskKind mask, F&& f) {
+  switch (mask) {
+    case V6MaskKind::None:
+      return f(std::integral_constant<V6MaskKind, V6MaskKind::None>{});
+    case V6MaskKind::NaN:
+      return f(std::integral_constant<V6MaskKind, V6MaskKind::NaN>{});
+    default:
+      return f(std::integral_constant<V6MaskKind, V6MaskKind::Zero>{});
   }
 }
 
@@ -1186,15 +1214,10 @@ bool buildV6StreamsFused(
     V6MaskKind mask, V6Streams& streams, uint8_t* valid_bits) {
   reserveV6Streams(streams, n);
   return withV6Predictor(predictor, [&](auto predictor_tag) {
-    constexpr V6Predictor P = decltype(predictor_tag)::value;
-    switch (mask) {
-      case V6MaskKind::None:
-        return encodeV6GeometryFused<P, V6MaskKind::None>(geometry, points, point_step, n, lag, streams, valid_bits);
-      case V6MaskKind::NaN:
-        return encodeV6GeometryFused<P, V6MaskKind::NaN>(geometry, points, point_step, n, lag, streams, valid_bits);
-      default:
-        return encodeV6GeometryFused<P, V6MaskKind::Zero>(geometry, points, point_step, n, lag, streams, valid_bits);
-    }
+    return withV6Mask(mask, [&](auto mask_tag) {
+      return encodeV6GeometryFused<decltype(predictor_tag)::value, decltype(mask_tag)::value>(
+          geometry, points, point_step, n, lag, streams, valid_bits);
+    });
   });
 }
 
@@ -1314,17 +1337,17 @@ size_t estimateV6Streams(
 
 // The predictor with the smallest stage-1 size on the first points of the chunk.
 V6Predictor chooseV6Predictor(const V6ChunkGeometry& chunk, size_t probe, size_t lag, V6Streams& streams) {
-  const V6Predictor candidates[4] = {
-      V6Predictor::Previous, V6Predictor::SecondOrder, V6Predictor::LagK, V6Predictor::Median};
-  const size_t count = (lag > 1 && lag + 1 < probe) ? 4 : 2;  // LagK and Median need a lag within the probe
   V6Predictor best = V6Predictor::Previous;
   size_t best_bytes = std::numeric_limits<size_t>::max();
-  for (size_t k = 0; k < count; ++k) {
+  for (const V6Predictor candidate : kV6Predictors) {
+    if (usableV6Predictor(candidate, lag, probe) != candidate) {
+      continue;
+    }
     // a candidate wins only with a smaller size, so its estimate can stop at the best size so far
-    const size_t bytes = estimateV6Streams(chunk, probe, candidates[k], lag, streams, best_bytes);
+    const size_t bytes = estimateV6Streams(chunk, probe, candidate, lag, streams, best_bytes);
     if (bytes < best_bytes) {
       best_bytes = bytes;
-      best = candidates[k];
+      best = candidate;
     }
   }
   return best;
@@ -1526,10 +1549,14 @@ void v7MedianResiduals(const int32_t* h, size_t n, size_t lag, int32_t* out) {
 }
 
 // The residual stream of a column, for the points with valid[i] != 0 (all of them when `valid` is null), as byte
-// planes when `planes` and possible. Returns its size, and in `first_plane` that of the first plane, 0 without planes.
+// planes when `planes` and possible. Fills the values of the other points first. Returns its size, and in `first_plane`
+// that of the first plane, 0 without planes.
 size_t encodeV7Column(
-    const int32_t* values, const uint8_t* valid, size_t n, V6Predictor predictor, size_t lag, bool planes,
+    int32_t* values, const uint8_t* valid, size_t n, V6Predictor predictor, size_t lag, bool planes,
     ScratchArray<uint8_t>& stream, ScratchArray<uint8_t>& spare, size_t& first_plane) {
+  if (valid) {
+    fillV7Column(values, valid, n, predictor, lag);
+  }
   if (predictor == V6Predictor::Median) {
     thread_local ScratchArray<int32_t> residuals;
     v7MedianResiduals(values, n, lag, residuals.ensure(n));
@@ -1622,6 +1649,14 @@ void readV6IntColumn(
 bool overlap(const PointField& a, const PointField& b) {
   return uint64_t{a.offset} < uint64_t{b.offset} + SizeOf(b.type) &&
          uint64_t{b.offset} < uint64_t{a.offset} + SizeOf(a.type);
+}
+
+// Field `index` shares bytes with another one.
+bool sharesBytes(const EncodingInfo& info, size_t index) {
+  const PointField& field = info.fields[index];
+  return std::any_of(info.fields.begin(), info.fields.end(), [&field](const PointField& other) {
+    return &other != &field && overlap(field, other);
+  });
 }
 
 // The decoder can restore the values of a field at the points of a chunk from the distances: they are distances at the
@@ -1770,9 +1805,6 @@ int64_t divideV6SpinDistances(const V6ChunkGeometry& chunk, int64_t divisor, V6S
 // others get the values that the decoder has there.
 void codeV6SpinDistances(
     int32_t* distance, const uint8_t* valid, size_t n, V6Predictor predictor, size_t lag, V6SpinStreams& streams) {
-  if (valid) {
-    fillV7Column(distance, valid, n, predictor, lag);
-  }
   streams.size[0] = encodeV7Column(
       distance, valid, n, predictor, lag, streams.planes, streams.data[0], streams.spare, streams.first_plane);
 }
@@ -2067,20 +2099,11 @@ bool encodeV6SpinBlocks(
   auto with_grid = [&]<typename T, bool Rings, bool Moves>(
                        std::type_identity<T>, std::bool_constant<Rings>, std::bool_constant<Moves>) {
     const size_t offset = field ? field->offset : 0;
-    switch (mask) {
-      case V6MaskKind::None:
-        return encodeV6SpinBlocks<V6MaskKind::None, T, Rings, Moves>(
-            geometry, points, point_step, n, first, model, grid, offset, divisor, predictor, lag, streams, valid_bits,
-            mask);
-      case V6MaskKind::NaN:
-        return encodeV6SpinBlocks<V6MaskKind::NaN, T, Rings, Moves>(
-            geometry, points, point_step, n, first, model, grid, offset, divisor, predictor, lag, streams, valid_bits,
-            mask);
-      default:
-        return encodeV6SpinBlocks<V6MaskKind::Zero, T, Rings, Moves>(
-            geometry, points, point_step, n, first, model, grid, offset, divisor, predictor, lag, streams, valid_bits,
-            mask);
-    }
+    return withV6Mask(mask, [&](auto mask_tag) {
+      return encodeV6SpinBlocks<decltype(mask_tag)::value, T, Rings, Moves>(
+          geometry, points, point_step, n, first, model, grid, offset, divisor, predictor, lag, streams, valid_bits,
+          mask);
+    });
   };
   auto with_type = [&]<typename T>(std::type_identity<T> type) {
     return grid ? with_grid(type, std::true_type{}, std::false_type{})
@@ -2119,11 +2142,10 @@ bool encodeV6SpinBlocks(
 V6Predictor chooseV6SpinPredictor(const V6ChunkGeometry& chunk, size_t lag, V6SpinStreams& streams) {
   V6Predictor best = V6Predictor::Previous;
   size_t best_bytes = std::numeric_limits<size_t>::max();
-  constexpr V6Predictor kCandidates[4] = {
-      V6Predictor::Previous, V6Predictor::SecondOrder, V6Predictor::LagK, V6Predictor::Median};
-  const size_t candidates = (lag > 1 && lag + 1 < chunk.points) ? 4 : 2;
-  for (size_t k = 0; k < candidates; ++k) {
-    const V6Predictor candidate = kCandidates[k];
+  for (const V6Predictor candidate : kV6Predictors) {
+    if (usableV6Predictor(candidate, lag, chunk.points) != candidate) {
+      continue;
+    }
     codeV6SpinDistances(chunk, candidate, lag, streams);
     if (streams.size[0] < best_bytes) {
       best_bytes = streams.size[0];
@@ -2245,8 +2267,6 @@ namespace {
 constexpr size_t kColumnProbePoints = 8192;
 constexpr size_t kColumnMinGain = 256;  // the least gain of a column section, in points per byte
 constexpr size_t kMedianMinGain = 50;   // and of the Median predictor there, as a part of the size
-constexpr V6Predictor kColumnPredictors[] = {
-    V6Predictor::Previous, V6Predictor::SecondOrder, V6Predictor::LagK, V6Predictor::Median};
 constexpr size_t kMaxListedFields = kV6GeometryFields + 32;
 
 // A spin model that lasts for this many clouds is of a sensor that does not change all the time.
@@ -2265,7 +2285,9 @@ class V6CloudEncoder {
         state_(state),
         geometry_(makeV6Geometry(info)),
         points_count_(points_count),
-        points_per_chunk_(points_per_chunk) {
+        points_per_chunk_(points_per_chunk),
+        ring_field_(findField(info, "ring", isV7RingField)),
+        range_field_(findField(info, "range", isV7RangeField)) {
     std::vector<size_t> adaptive_indexes;
     for (size_t index = kV6GeometryFields; index < info.fields.size(); ++index) {
       const auto& field = info.fields[index];
@@ -2392,18 +2414,6 @@ class V6CloudEncoder {
     use_spin_ = !state_.spin_model.empty();
   }
 
-  // The field with the ring of the points: one named "ring" that shares no bytes with another, or kNoField.
-  size_t ringField() const {
-    for (size_t index = kV6GeometryFields; index < info_.fields.size() && index < 255; ++index) {
-      const PointField& field = info_.fields[index];
-      if (field.name == "ring" && isV7RingField(info_, index)) {
-        const auto shares = [&field](const PointField& other) { return &other != &field && overlap(field, other); };
-        return std::none_of(info_.fields.begin(), info_.fields.end(), shares) ? index : kNoField;
-      }
-    }
-    return kNoField;
-  }
-
   // The rows and columns of the model: those of an organized cloud, or, when the cloud is not stored row by row, those
   // that the ring field gives (see V6RingGrid). False when there are none.
   bool findSpinGrid(const uint8_t* cloud) {
@@ -2414,14 +2424,13 @@ class V6CloudEncoder {
       return false;
     }
     const bool organized = info_.height > 1 && info_.width >= kSpinMinColumns;
-    const size_t field = ringField();
-    if (field == kNoField) {
+    if (ring_field_ == kNoField) {
       return organized;
     }
     V6RingGrid& grid = state_.scratch->grid;
     const auto read_rings = [&](size_t n) {
       grid.row.assign(n + 4, 0);
-      return readV7Column(info_.fields[field], cloud, info_.point_step, n, grid.row.data());
+      return readV7Column(info_.fields[ring_field_], cloud, info_.point_step, n, grid.row.data());
     };
     const size_t prefix = std::min<size_t>(points_count_, 1024);  // tells the clouds that are stored row by row
     if (!read_rings(prefix)) {
@@ -2599,18 +2608,28 @@ class V6CloudEncoder {
     appendV6GeometryHeader(header, info_.version, out);
     for (size_t axis = 0; axis < kV6GeometryFields; ++axis) {
       mark_section();
-      if (header.planes & (1u << axis)) {
-        appendPlanes(streams.data[axis], streams.size[axis], first_plane[axis], out, mark_section);
-      } else if (header.mode == V6GeometryMode::Raw) {
+      if (header.mode == V6GeometryMode::Raw) {
         appendRawFloatColumn(out, points, info_.point_step, geometry_.offset[axis], n);
       } else {
-        appendBytes(out, streams.data[axis].data(), streams.size[axis]);
+        appendStream(streams.data[axis], streams.size[axis], first_plane[axis], out, mark_section);
       }
     }
     appendOtherFields(points, n, out, mark_section, kNoField, header.valid_bits, header.lag);
   }
 
  private:
+  // The first field after x, y, z with this name that has accept(info, index), if it shares no bytes with another one:
+  // the decoder writes it together with x, y, z, not in the order of the fields. Else kNoField.
+  static size_t findField(
+      const EncodingInfo& info, std::string_view name, bool (*accept)(const EncodingInfo&, size_t)) {
+    for (size_t index = kV6GeometryFields; index < info.fields.size() && index < 255; ++index) {
+      if (info.fields[index].name == name && accept(info, index)) {
+        return sharesBytes(info, index) ? kNoField : index;
+      }
+    }
+    return kNoField;
+  }
+
   // The next probe compares the model with the standard predictors.
   void compareSpinSoon() {
     state_.spin_compare_in = 1;
@@ -2659,63 +2678,60 @@ class V6CloudEncoder {
     return CompressChunk(info_.compression_opt, ConstBufferView(stream.data(), stream.size()), out);
   }
 
-  // Stores a stream of varints as byte planes: in any case, or when `compare`, if they are smaller after stage 2.
-  // Returns the size of the first plane, 0 when the stream is as it was.
-  size_t splitStream(ScratchArray<uint8_t>& stream, size_t size, bool compare) {
-    if (compare && info_.compression_opt == CompressionOption::NONE) {
-      return 0;
+  // A stream of varints after stage 2, as it is and as byte planes; first_plane is 0 when the planes are not better.
+  struct StoredSizes {
+    size_t plain = 0;
+    size_t planes = 0;
+    size_t first_plane = 0;
+
+    size_t best() const {
+      return first_plane != 0 ? planes : plain;
+    }
+  };
+
+  // Compares them. The planes are left in the scratch buffer.
+  StoredSizes compareStorage(const uint8_t* stream, size_t size) {
+    StoredSizes sizes;
+    sizes.plain = compressedSize({stream, size});
+    if (info_.compression_opt == CompressionOption::NONE) {
+      return sizes;
     }
     V6EncoderScratch& scratch = *state_.scratch;
     uint8_t* const planes = scratch.planes.ensure(size + 8);
-    const size_t first_plane = splitVarintPlanes(stream.data(), size, planes, scratch.spare);
+    const size_t first_plane = splitVarintPlanes(stream, size, planes, scratch.spare);
     if (first_plane == 0) {
-      return 0;
+      return sizes;
     }
-    if (compare && !planesPay(planesSize({planes, size}, first_plane), compressedSize({stream.data(), size}))) {
-      return 0;
+    sizes.planes = compressedSize({planes, first_plane}) + compressedSize({planes + first_plane, size - first_plane});
+    if (sizes.planes + sizes.plain / 256 + 16 < sizes.plain) {  // one more block for stage 2: not for a few bytes
+      sizes.first_plane = first_plane;
     }
-    std::swap(stream, scratch.planes);
+    return sizes;
+  }
+
+  // Stores a stream of varints as byte planes: in any case, or when `compare`, if they are smaller after stage 2.
+  // Returns the size of the first plane, 0 when the stream is as it was.
+  size_t splitStream(ScratchArray<uint8_t>& stream, size_t size, bool compare) {
+    V6EncoderScratch& scratch = *state_.scratch;
+    const size_t first_plane =
+        compare ? compareStorage(stream.data(), size).first_plane
+                : splitVarintPlanes(stream.data(), size, scratch.planes.ensure(size + 8), scratch.spare);
+    if (first_plane != 0) {
+      std::swap(stream, scratch.planes);
+    }
     return first_plane;
   }
 
-  // Byte planes are one more block for stage 2: not for a few bytes.
-  static bool planesPay(size_t planes, size_t stream) {
-    return planes + stream / 256 + 16 < stream;
-  }
-
-  // Size after stage 2 of a stream stored as byte planes: two blocks.
-  size_t planesSize(std::span<const uint8_t> planes, size_t first_plane) {
-    return compressedSize(planes.first(first_plane)) + compressedSize(planes.subspan(first_plane));
-  }
-
-  // Size after stage 2 of a stream of varints, as byte planes when these are smaller. Changes the stream.
-  size_t storedSize(ScratchArray<uint8_t>& stream, size_t size) {
-    const size_t first_plane = splitStream(stream, size, /*compare=*/true);
-    return first_plane != 0 ? planesSize({stream.data(), size}, first_plane) : compressedSize({stream.data(), size});
-  }
-
-  static void appendPlanes(
-      ScratchArray<uint8_t>& planes, size_t size, size_t first_plane, BufferView& out,
+  // A stream as it is when first_plane is 0, else as byte planes: two blocks for stage 2.
+  static void appendStream(
+      ScratchArray<uint8_t>& stream, size_t size, size_t first_plane, BufferView& out,
       const std::function<void()>& mark_section) {
-    appendBytes(out, planes.data(), first_plane);
-    if (first_plane < size) {
+    const size_t first = first_plane != 0 ? first_plane : size;
+    appendBytes(out, stream.data(), first);
+    if (first < size) {
       mark_section();
-      appendBytes(out, planes.data() + first_plane, size - first_plane);
+      appendBytes(out, stream.data() + first, size - first);
     }
-  }
-
-  // The integer field that may hold the distances of the model, or kNoField. Not one that shares bytes with another
-  // field: the decoder writes it together with x, y, z, not in the order of the fields.
-  size_t rangeField() const {
-    for (size_t index = kV6GeometryFields; index < info_.fields.size() && index < 255; ++index) {
-      const PointField& field = info_.fields[index];
-      if (field.name != "range" || !IsAdaptiveIntType(field.type)) {
-        continue;
-      }
-      const auto shares_bytes = [&field](const PointField& other) { return &other != &field && overlap(field, other); };
-      return std::none_of(info_.fields.begin(), info_.fields.end(), shares_bytes) ? index : kNoField;
-    }
-    return kNoField;
   }
 
   // A model to try, and the integer field that has its distances.
@@ -2863,7 +2879,7 @@ class V6CloudEncoder {
     }
     state_.spin_fit_share.reset();
     state_.refit_every_cloud = state_.spin_refit_failed = false;  // of the model before
-    const size_t range_field = state_.lidar_model >= 2 ? rangeField() : kNoField;
+    const size_t range_field = state_.lidar_model >= 2 ? range_field_ : kNoField;
     for (const size_t field : {range_field, kNoField}) {
       for (SpinCandidate& candidate : fitSpin(cloud, field)) {
         compareSpin(cloud, candidate, saved, /*only_candidate=*/false);
@@ -2876,24 +2892,35 @@ class V6CloudEncoder {
     }
   }
 
-  // First, the size after stage 2 of the distances of the chunk in the scratch buffers followed by the "range" field,
-  // both with `predictor`. The field repeats most residuals of the distances, and a point where the two differ breaks
-  // fewer of these matches with the previous point than with a predictor that looks at several points. Second, the size
-  // of the field alone.
-  std::pair<size_t, size_t> sizeWithRangeField(const uint8_t* points, size_t n, V6Predictor predictor) {
+  // Size after stage 2 of the distances of the chunk in the scratch buffers followed by the stream of a field.
+  size_t sizeAfterDistances(std::span<const uint8_t> stream) {
+    const std::span<const uint8_t> distances = state_.scratch->spin.stream(0);
+    std::vector<uint8_t> both(distances.begin(), distances.end());
+    both.insert(both.end(), stream.begin(), stream.end());
+    return compressedSize(both);
+  }
+
+  // The stream of the "range" field at the points of the quantized chunk in the scratch buffers.
+  std::span<const uint8_t> codeRangeField(const uint8_t* points, V6Predictor predictor) {
     V6EncoderScratch& scratch = *state_.scratch;
-    const uint8_t* const valid = scratch.chunk.valid.data();
-    codeV6SpinDistances(scratch.chunk, predictor, *state_.lag, scratch.spin);
-    std::vector<uint8_t> both(scratch.spin.data[0].data(), scratch.spin.data[0].data() + scratch.spin.size[0]);
+    const size_t n = scratch.chunk.points;
     thread_local ScratchArray<int32_t> values;
-    readV7Column(info_.fields[rangeField()], points, info_.point_step, n, values.ensure(n + 4));
-    fillV7Column(values.data(), valid, n, predictor, *state_.lag);
+    readV7Column(info_.fields[range_field_], points, info_.point_step, n, values.ensure(n + 4));
     size_t first_plane = 0;
     const size_t size = encodeV7Column(
-        values.data(), valid, n, predictor, *state_.lag, /*planes=*/false, scratch.column_stream, scratch.spare,
-        first_plane);
-    both.insert(both.end(), scratch.column_stream.data(), scratch.column_stream.data() + size);
-    return {compressedSize(both), compressedSize({scratch.column_stream.data(), size})};
+        values.data(), scratch.chunk.valid.data(), n, predictor, *state_.lag, /*planes=*/false, scratch.column_stream,
+        scratch.spare, first_plane);
+    return {scratch.column_stream.data(), size};
+  }
+
+  // First, the size after stage 2 of the distances of that chunk followed by the "range" field, both with `predictor`.
+  // The field repeats most residuals of the distances, and a point where the two differ breaks fewer of these matches
+  // with the previous point than with a predictor that looks at several points. Second, the size of the field alone.
+  std::pair<size_t, size_t> sizeWithRangeField(const uint8_t* points, V6Predictor predictor) {
+    V6EncoderScratch& scratch = *state_.scratch;
+    codeV6SpinDistances(scratch.chunk, predictor, *state_.lag, scratch.spin);
+    const std::span<const uint8_t> field = codeRangeField(points, predictor);
+    return {sizeAfterDistances(field), compressedSize(field)};
   }
 
   // Compares a model with the standard predictors on each chunk, by the size after stage 2:
@@ -2942,29 +2969,30 @@ class V6CloudEncoder {
       size_t field_section = linked ? deltaSectionSize(scratch.spin.field) : 0;  // what linking the field saves
       if (linked && SizeOf(info_.fields[candidate.field].type) <= 4) {           // or a column section
         for (const V6Predictor p : {V6Predictor::Previous, predictor}) {
-          field_section = std::min(field_section, sizeWithRangeField(points, n, p).second);
+          field_section = std::min(field_section, compressedSize(codeRangeField(points, p)));
         }
       }
-      if (!linked && rangeField() != kNoField && SizeOf(info_.fields[rangeField()].type) == 4) {
-        const auto [previous, field_previous] = sizeWithRangeField(points, n, V6Predictor::Previous);
+      if (!linked && range_field_ != kNoField && SizeOf(info_.fields[range_field_].type) == 4) {
+        const auto [previous, field_previous] = sizeWithRangeField(points, V6Predictor::Previous);
         const auto [both, field] = predictor == V6Predictor::Previous ? std::pair{previous, field_previous}
-                                                                      : sizeWithRangeField(points, n, predictor);
+                                                                      : sizeWithRangeField(points, predictor);
         predictor = previous <= both ? V6Predictor::Previous : predictor;
         added = std::min(previous, both) - std::min({previous, both, field_previous, field});
       }
       codeV6SpinDistances(chunk, predictor, *state_.lag, scratch.spin);
-      size_t spin = std::min(added, storedSize(scratch.spin.data[0], scratch.spin.size[0]));
+      size_t spin = std::min(added, compareStorage(scratch.spin.data[0].data(), scratch.spin.size[0]).best());
       for (size_t k = 1; k < 3; ++k) {
         spin += compressedSize(scratch.spin.stream(k));
       }
       size_t standard = standard_sizes_[index] + field_section;
       if (standard_sizes_[index] == 0) {
-        buildV6Streams(chunk, usablePredictor(choice, n), *state_.lag, scratch.streams);
+        const auto usable = usableV6Predictor(static_cast<V6Predictor>(choice.predictor), *state_.lag, n);
+        buildV6Streams(chunk, usable, *state_.lag, scratch.streams);
         const auto model_is_better = [&] {  // whatever the next axes add
           return 10 * spin < 9 * standard && saved + static_cast<double>(standard) > static_cast<double>(spin);
         };
         for (size_t axis = 0; axis < 3 && !(only_candidate && model_is_better()); ++axis) {
-          const size_t size = storedSize(scratch.streams.data[axis], scratch.streams.size[axis]);
+          const size_t size = compareStorage(scratch.streams.data[axis].data(), scratch.streams.size[axis]).best();
           standard += size;
           standard_sizes_[index] += size;
         }
@@ -3021,11 +3049,8 @@ class V6CloudEncoder {
     }
     V6GeometryHeader header;
     header.mode = V6GeometryMode::Spin;
-    header.predictor = static_cast<V6Predictor>(predictor);
     header.lag = state_.lag.value_or(0);
-    if (v6UsesLag(header.predictor) && (header.lag < 2 || header.lag + 1 >= n)) {
-      header.predictor = V6Predictor::Previous;
-    }
+    header.predictor = usableV6Predictor(static_cast<V6Predictor>(predictor), header.lag, n);
     bool linked = state_.spin_field != kNoField;
     bool coded = false;
     const bool probe_planes = choice.spin_planes == ChunkChoice::kNotProbed;
@@ -3118,11 +3143,7 @@ class V6CloudEncoder {
     appendUVarint(scratch.spin.size[0], out);
     for (size_t k = 0; k < 3; ++k) {
       mark_section();
-      if (k == 0 && first_plane != 0) {
-        appendPlanes(scratch.spin.data[0], scratch.spin.size[0], first_plane, out, mark_section);
-      } else {
-        appendBytes(out, scratch.spin.data[k].data(), scratch.spin.size[k]);
-      }
+      appendStream(scratch.spin.data[k], scratch.spin.size[k], k == 0 ? first_plane : 0, out, mark_section);
     }
     return true;
   }
@@ -3138,15 +3159,6 @@ class V6CloudEncoder {
     }
   }
 
-  // The predictor of the chunk, or Previous when the lag does not fit the chunk.
-  V6Predictor usablePredictor(const ChunkChoice& choice, size_t n) const {
-    const auto predictor = static_cast<V6Predictor>(choice.predictor);
-    if (v6UsesLag(predictor) && (*state_.lag < 2 || *state_.lag + 1 >= n)) {
-      return V6Predictor::Previous;
-    }
-    return predictor;
-  }
-
   // Codes the geometry of the chunk into the scratch streams: in one pass (the steady state), or in two
   // (quantize, then code) when a value needs double precision. Returns the header of the geometry section:
   // Raw when a value cannot be coded.
@@ -3159,7 +3171,7 @@ class V6CloudEncoder {
 
     bool coded = false;
     if (choice.predictor != ChunkChoice::kNotProbed) {
-      header.predictor = usablePredictor(choice, n);
+      header.predictor = usableV6Predictor(static_cast<V6Predictor>(choice.predictor), header.lag, n);
       header.mask = static_cast<V6MaskKind>(choice.mask);
       mask_bits.assign(header.mask == V6MaskKind::None ? 0 : (n + 7) / 8, 0);
       coded = buildV6StreamsFused(
@@ -3174,7 +3186,7 @@ class V6CloudEncoder {
       }
       // the chunk was probed (it is not raw); the mask kind is the one of this cloud
       choice.mask = static_cast<uint8_t>(chunk.mask);
-      header.predictor = usablePredictor(choice, n);
+      header.predictor = usableV6Predictor(static_cast<V6Predictor>(choice.predictor), header.lag, n);
       header.mask = chunk.mask;
       buildV6Streams(chunk, header.predictor, header.lag, scratch.streams);
       packMask(chunk, n);
@@ -3187,11 +3199,11 @@ class V6CloudEncoder {
   // The rings of the chunk, points `first` and up of the cloud: see decodeRings.
   void appendRings(size_t first, size_t n, BufferView& out, const std::function<void()>& mark_section) {
     V6EncoderScratch& scratch = *state_.scratch;
-    const int32_t* const row = grid_->row.data() + first;
+    int32_t* const row = grid_->row.data() + first;
     const size_t lag = state_.lag.value_or(0), compared = lag < n ? std::min<size_t>(n - lag, 1024) : 0;
     const bool repeats = lag > 0 && compared > 0 && std::equal(row, row + compared, row + lag);
     const V6Predictor predictor = repeats ? V6Predictor::LagK : V6Predictor::SecondOrder;
-    appendByte(out, static_cast<uint8_t>(ringField() + 1));
+    appendByte(out, static_cast<uint8_t>(ring_field_ + 1));
     appendByte(out, static_cast<uint8_t>(predictor));
     appendUVarint(static_cast<uint64_t>(grid_->column[first]), out);
     size_t first_plane = 0;
@@ -3216,7 +3228,7 @@ class V6CloudEncoder {
       skip[linked_field] = 1;
     }
     if (rings_written_) {
-      skip[ringField()] = 1;
+      skip[ring_field_] = 1;
       rings_written_ = false;
     }
     uint64_t listed = 0;
@@ -3277,16 +3289,12 @@ class V6CloudEncoder {
     const V6EncoderState::ColumnChoice& choice = state_.columns[index];
     int32_t* const values = scratch.columns[index].data();
     uint8_t coding = choice.as_distances && spin_coding_ ? *spin_coding_ : choice.coding;
-    auto predictor = static_cast<V6Predictor>(coding & kColumnPredictor);
-    if (v6UsesLag(predictor) && (lag < 2 || lag + 1 >= n)) {
-      predictor = V6Predictor::Previous;
-      coding &= static_cast<uint8_t>(~kColumnPredictor);
-    }
+    const V6Predictor predictor = usableV6Predictor(static_cast<V6Predictor>(coding & kColumnPredictor), lag, n);
+    coding = static_cast<uint8_t>((coding & ~kColumnPredictor) | static_cast<uint8_t>(predictor));
     const uint8_t* valid = nullptr;
     if (coding & kColumnValidOnly) {
       if (!scratch.column_valid.empty() && isZeroWhereInvalid(values, scratch.column_valid.data(), n)) {
         valid = scratch.column_valid.data();
-        fillV7Column(values, valid, n, predictor, lag);
       } else {
         coding &= static_cast<uint8_t>(~kColumnValidOnly);
       }
@@ -3301,11 +3309,7 @@ class V6CloudEncoder {
     appendByte(out, static_cast<uint8_t>(index));
     appendByte(out, coding);
     mark_section();
-    if (first_plane != 0) {
-      appendPlanes(scratch.column_stream, size, first_plane, out, mark_section);
-    } else {
-      appendBytes(out, scratch.column_stream.data(), size);
-    }
+    appendStream(scratch.column_stream, size, first_plane, out, mark_section);
     if (static_cast<double>(size) > (2.0 * choice.bytes_per_point + 0.25) * static_cast<double>(n) + 64.0) {
       columns_are_stale_ = true;  // the data has changed
     }
@@ -3322,21 +3326,15 @@ class V6CloudEncoder {
       return;
     }
     const size_t lag = state_.lag.value_or(0);
-    std::vector<uint8_t> both(scratch.spin.data[0].data(), scratch.spin.data[0].data() + scratch.spin.size[0]);
     const auto size_after_distances = [&](uint8_t coding) {
       const auto predictor = static_cast<V6Predictor>(coding & kColumnPredictor);
       const uint8_t* const coded = (coding & kColumnValidOnly) ? valid : nullptr;
-      if (coded) {
-        fillV7Column(values, coded, n, predictor, lag);
-      }
       size_t first_plane = 0;
       const size_t size = encodeV7Column(
           values, coded, n, predictor, lag, (coding & kColumnPlanes) != 0, scratch.column_stream, scratch.spare,
           first_plane);
-      both.resize(scratch.spin.size[0]);
-      both.insert(both.end(), scratch.column_stream.data(), scratch.column_stream.data() + size);
       readV7Column(info_.fields[index], points, info_.point_step, n, values);  // as they were
-      return compressedSize(both);
+      return sizeAfterDistances({scratch.column_stream.data(), size});
     };
     choice.as_distances = size_after_distances(*spin_coding_) <= size_after_distances(choice.coding);
   }
@@ -3365,14 +3363,9 @@ class V6CloudEncoder {
     quantizeV6Chunk(geometry_, points, info_.point_step, n, chunk);
     const bool any_invalid = !chunk.raw && chunk.mask != V6MaskKind::None;
     std::vector<uint8_t> section(n * (kMaxVarintBytes + 2) + 1024);
-    const auto shares_bytes = [&](size_t index) {
-      return std::any_of(info_.fields.begin(), info_.fields.end(), [&](const PointField& other) {
-        return &other != &info_.fields[index] && overlap(info_.fields[index], other);
-      });
-    };
     for (size_t index = kV6GeometryFields; index < std::min(info_.fields.size(), kMaxListedFields); ++index) {
       const PointField& field = info_.fields[index];
-      if (index == linked_field || !isV7Column(info_, index) || shares_bytes(index)) {
+      if (index == linked_field || !isV7Column(info_, index) || sharesBytes(info_, index)) {
         continue;
       }
       int32_t* const values = scratch.columns[index].ensure(n);
@@ -3403,13 +3396,10 @@ class V6CloudEncoder {
     size_t best = std::numeric_limits<size_t>::max();
     V6EncoderScratch& scratch = *state_.scratch;
     const size_t lag = state_.lag.value_or(0);
-    for (const V6Predictor predictor : kColumnPredictors) {
-      const size_t min_lag = predictor == V6Predictor::Median ? kV7MinMedianRow : 2;
-      if (v6UsesLag(predictor) && (lag < min_lag || lag + 1 >= n)) {
+    for (const V6Predictor predictor : kV6Predictors) {
+      if (usableV6Predictor(predictor, lag, n) != predictor ||
+          (predictor == V6Predictor::Median && lag < kV7MinMedianRow)) {
         continue;
-      }
-      if (valid) {
-        fillV7Column(values, valid, n, predictor, lag);
       }
       size_t no_planes = 0;
       const size_t size =
@@ -3423,14 +3413,10 @@ class V6CloudEncoder {
           choice = {true, with_planes, static_cast<double>(size) / static_cast<double>(n)};
         }
       };
-      const size_t stream = compressedSize({scratch.column_stream.data(), size});
-      consider(stream, coding);
-      uint8_t* const planes = scratch.planes.ensure(size + 8);
-      if (const size_t first_plane = splitVarintPlanes(scratch.column_stream.data(), size, planes, scratch.spare)) {
-        const size_t split = planesSize({planes, size}, first_plane);
-        if (planesPay(split, stream)) {
-          consider(split, coding | kColumnPlanes);
-        }
+      const StoredSizes sizes = compareStorage(scratch.column_stream.data(), size);
+      consider(sizes.plain, coding);
+      if (sizes.first_plane != 0) {
+        consider(sizes.planes, coding | kColumnPlanes);
       }
     }
     return best;
@@ -3441,6 +3427,8 @@ class V6CloudEncoder {
   const V6Geometry geometry_;
   const size_t points_count_;
   const size_t points_per_chunk_;
+  const size_t ring_field_;   // with the ring of the points, or kNoField
+  const size_t range_field_;  // an integer field that may hold the distances of the model, or kNoField
   const uint8_t* cloud_ = nullptr;
   std::span<const uint8_t> spin_valid_bits_;  // of the chunk just coded with the model
   // The coding of the distances of this chunk, as that of a column section, when they are no field.
@@ -3448,8 +3436,8 @@ class V6CloudEncoder {
   std::vector<size_t> standard_sizes_;  // probeSpin: of x, y, z of each chunk with the standard predictors, 0: unknown
   bool columns_are_stale_ = false;
   bool use_spin_ = false;
-  const V6RingGrid* grid_ = nullptr;  // of the points in the model, null when they are stored row by row
-  size_t spin_width_ = 0;             // of the model of this cloud
+  V6RingGrid* grid_ = nullptr;  // of the points in the model, null when they are stored row by row
+  size_t spin_width_ = 0;       // of the model of this cloud
   size_t spin_height_ = 0;
   bool rings_written_ = false;       // in the spin section of the chunk
   bool spin_model_written_ = false;  // in a chunk of this cloud
@@ -4549,6 +4537,24 @@ void decodeV7Predictor(std::span<const uint8_t> valid_bits, size_t lag, size_t n
   }
 }
 
+// The values of n points, coded as in a column section, at the start of `input`, which is advanced. `valid_bits` tells
+// the points with a residual, empty for all. Returned in `spread`, or without `valid_bits` in a buffer of the thread
+// that the next call uses again; with room for 4 values more.
+int32_t* decodeV7Values(
+    ConstBufferView& input, V6Predictor predictor, size_t lag, bool planes, std::span<const uint8_t> valid_bits,
+    size_t n, ScratchArray<int32_t>& spread) {
+  int32_t* values = readV7Residuals(input, valid_bits.empty() ? n : countV6ValidPoints(valid_bits, n), planes);
+  if (!valid_bits.empty()) {
+    spreadV7Residuals(values, valid_bits, n, spread.ensure(n + 4));
+    values = spread.data();
+    std::fill_n(values + n, 4, 0);
+  }
+  withV6Predictor(predictor, [&](auto predictor_tag) {
+    decodeV7Predictor<decltype(predictor_tag)::value>(valid_bits, lag, n, values);
+  });
+  return values;
+}
+
 // The rings of a spin section, which the caller stores in their field: the rows of `grid`. Returns the index of the
 // field, and the column of the first point.
 std::pair<size_t, int32_t> decodeRings(
@@ -4564,10 +4570,9 @@ std::pair<size_t, int32_t> decodeRings(
   if (first_column >= uint64_t{info.width} * info.height) {
     throw std::runtime_error("V7: malformed rings in a lidar model section");
   }
-  int32_t* const rings = readV7Residuals(input, n, false);
-  withV6Predictor(static_cast<V6Predictor>(predictor), [&](auto predictor_tag) {
-    decodeV7Predictor<decltype(predictor_tag)::value>({}, lag, n, rings);
-  });
+  ScratchArray<int32_t> unused;  // all the points have a ring
+  const int32_t* const rings =
+      decodeV7Values(input, static_cast<V6Predictor>(predictor), lag, /*planes=*/false, {}, n, unused);
   grid.row.assign(rings, rings + n);
   grid.row.resize(n + 4, 0);
   const uint32_t highest = highestRing(grid.row);
@@ -4674,9 +4679,7 @@ std::array<size_t, 2> decodeV6SpinSection(
   if (distance_bytes > input.size() || m > input.size() - distance_bytes) {
     throw std::runtime_error("V7: lidar model stream sizes exceed the chunk");
   }
-  const uint8_t* distance_ptr = input.data();
-  const uint8_t* const distance_end = distance_ptr + distance_bytes;
-  const uint8_t* code = distance_end;
+  const uint8_t* code = input.data() + distance_bytes;
   const uint8_t* escape = code + m;
   const uint8_t* const section_end = input.data() + input.size();
 
@@ -4689,32 +4692,12 @@ std::array<size_t, 2> decodeV6SpinSection(
   const float invalid_value = header.mask == V6MaskKind::NaN ? std::numeric_limits<float>::quiet_NaN() : 0.0f;
 
   // the distances of all the points, coded as a column section without the invalid points
-  int32_t* distance = nullptr;
-#if defined(CLOUDINI_SSE41)
-  if (g_block_decoders) {
-    const uint8_t* stream_end = nullptr;
-    distance = readV7Stream(input, m, (flags & kSpinPlanes) != 0, stream_end);
-    if (stream_end != distance_end) {
-      distance = nullptr;
-    }
+  thread_local ScratchArray<int32_t> spread;
+  const int32_t* const distance =
+      decodeV7Values(input, header.predictor, header.lag, (flags & kSpinPlanes) != 0, header.valid_bits, n, spread);
+  if (input.data() != code) {
+    throw std::runtime_error("V7: lidar model stream sizes do not match their content");
   }
-#endif
-  if (!distance) {
-    ConstBufferView stream(distance_ptr, static_cast<size_t>(distance_bytes));
-    distance = readV7Residuals(stream, m, (flags & kSpinPlanes) != 0);
-    if (!stream.empty()) {
-      throw std::runtime_error("V7: lidar model stream sizes do not match their content");
-    }
-  }
-  if (!header.valid_bits.empty()) {
-    thread_local ScratchArray<int32_t> spread;
-    spreadV7Residuals(distance, header.valid_bits, n, spread.ensure(n + 4));
-    distance = spread.data();
-    std::fill_n(distance + n, 4, 0);
-  }
-  withV6Predictor(header.predictor, [&](auto predictor_tag) {
-    decodeV7Predictor<decltype(predictor_tag)::value>(header.valid_bits, header.lag, n, distance);
-  });
 
   bool decoded = false;
 #if defined(CLOUDINI_SSE41)
@@ -4910,17 +4893,11 @@ void decodeV7Columns(
     const std::span<const uint8_t> valid_bits =
         (coding & kColumnValidOnly) ? header.valid_bits : std::span<const uint8_t>{};
     Column& column = columns[done];
-    const size_t m = valid_bits.empty() ? n : countV6ValidPoints(valid_bits, n);
-    const int32_t* const residual = readV7Residuals(input, m, (coding & kColumnPlanes) != 0);
-    int32_t* const h = column.values.ensure(n + 4);
+    const int32_t* const values =
+        decodeV7Values(input, predictor, header.lag, (coding & kColumnPlanes) != 0, valid_bits, n, column.values);
     if (valid_bits.empty()) {
-      std::copy_n(residual, n, h);
-    } else {
-      spreadV7Residuals(residual, valid_bits, n, h);
+      std::copy_n(values, n, column.values.ensure(n + 4));
     }
-    withV6Predictor(predictor, [&](auto predictor_tag) {
-      decodeV7Predictor<decltype(predictor_tag)::value>(valid_bits, header.lag, n, h);
-    });
     column.field = index;
     column.valid_bits = valid_bits;
   }

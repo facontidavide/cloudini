@@ -33,6 +33,23 @@ struct Rotation {
   double s = 0.0;
 };
 
+// The value in the middle, the higher of two. Changes the order of the values, at least one.
+double median(std::span<double> values) {
+  const auto middle = values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2);
+  std::nth_element(values.begin(), middle, values.end());
+  return *middle;
+}
+
+// The azimuths of a model, in fixed point.
+void storeColumns(const std::vector<Rotation>& columns, V6SpinModel& model) {
+  model.cos.resize(columns.size());
+  model.sin.resize(columns.size());
+  for (size_t c = 0; c < columns.size(); ++c) {
+    model.cos[c] = static_cast<int32_t>(std::lrint(columns[c].c * 0x1p24));
+    model.sin[c] = static_cast<int32_t>(std::lrint(columns[c].s * 0x1p24));
+  }
+}
+
 // Normalizes a sum of vectors; false when there is no direction in it.
 bool normalize(Rotation& a) {
   const double norm = std::hypot(a.c, a.s);
@@ -201,11 +218,10 @@ int chooseScale(
     return 0;
   }
   std::vector<double> sorted = lengths;
-  const auto middle = sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2);
-  std::nth_element(sorted.begin(), middle, sorted.end());
+  const double middle = median(sorted);
   int scale = 0;
   for (size_t k = 0; k < rows.size(); ++k) {
-    while (lengths[k] < 1.5 * *middle && scale < kSpinMaxScale && !fits(lines[rows[k]], scale)) {
+    while (lengths[k] < 1.5 * middle && scale < kSpinMaxScale && !fits(lines[rows[k]], scale)) {
       ++scale;
     }
   }
@@ -463,17 +479,16 @@ double solveFrame(
       }
       sorted[i] = std::hypot(r.value[0], r.value[1]);
     }
-    const auto middle = sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2);
-    std::nth_element(sorted.begin(), middle, sorted.end());
-    const bool better = *middle < before, much_better = *middle < 0.98 * before;
+    const double middle = median(sorted);
+    const bool better = middle < before, much_better = middle < 0.98 * before;
     if (better) {
-      before = *middle;
+      before = middle;
       frame = solved;
     }
     if (!much_better || round == kMotionRounds) {
       break;  // as near as it gets
     }
-    const double spread = std::max(2.5 * *middle, 0.05);
+    const double spread = std::max(2.5 * middle, 0.05);
 
     std::vector<double> normal(size * size, 0.0), right(size, 0.0);  // the lower triangle
     std::vector<double> of_column(used_columns.size() * size, 0.0);
@@ -670,11 +685,6 @@ bool findFrame(
       if (errors.empty()) {
         continue;
       }
-      const auto median = [](std::vector<double>& values) {
-        const auto middle = values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2);
-        std::nth_element(values.begin(), middle, values.end());
-        return *middle;
-      };
       const double error = median(errors);
       if (error < best) {
         best = error;
@@ -702,9 +712,7 @@ double centreHeight(const std::vector<Line>& lines) {
   if (heights.empty()) {
     return 0.0;
   }
-  const auto middle = heights.begin() + static_cast<std::ptrdiff_t>(heights.size() / 2);
-  std::nth_element(heights.begin(), middle, heights.end());
-  return *middle;
+  return median(heights);
 }
 
 // The frame in which some points of a cloud, with the coordinates of the cloud, are nearest to a model. `columns` and
@@ -957,12 +965,7 @@ bool FitV6SpinModel(
     }
     model.fraction = fraction;
     model.scale = scale;
-    model.cos.resize(width);
-    model.sin.resize(width);
-    for (size_t c = 0; c < width; ++c) {
-      model.cos[c] = static_cast<int32_t>(std::lrint(columns[c].c * 0x1p24));
-      model.sin[c] = static_cast<int32_t>(std::lrint(columns[c].s * 0x1p24));
-    }
+    storeColumns(columns, model);
     model.rows.resize(height);
     for (size_t r = 0; r < height; ++r) {
       model.rows[r].fitted = lines[r].fitted;
@@ -1103,9 +1106,7 @@ bool FitV6SpinModel(
     if (sorted.empty()) {
       return fitted;
     }
-    const auto middle = sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2);
-    std::nth_element(sorted.begin(), middle, sorted.end());
-    const double limit = 3.0 * *middle + 0.05;
+    const double limit = 3.0 * median(sorted) + 0.05;
     size_t kept = 0;
     for (size_t r = 0, i = 0; r < height; ++r) {
       for (const size_t end = row_start[r + 1]; i < end; ++i) {
@@ -1441,12 +1442,7 @@ bool RefitV6SpinColumns(const V6SpinInput& input, V6SpinModel& model, const V6Ri
   if (!fit_columns()) {
     return false;
   }
-  model.cos.resize(width);
-  model.sin.resize(width);
-  for (size_t c = 0; c < width; ++c) {
-    model.cos[c] = static_cast<int32_t>(std::lrint(columns[c].c * 0x1p24));
-    model.sin[c] = static_cast<int32_t>(std::lrint(columns[c].s * 0x1p24));
-  }
+  storeColumns(columns, model);
   setV6SpinMotion(model);
   return true;
 }
@@ -1479,11 +1475,6 @@ V6SpinColumnTable stepV6SpinColumns(const V6SpinModel& model, int shift) {
   const size_t width = model.cos.size();
   std::vector<double> turns(width);  // continuous
   std::vector<double> scratch(width);
-  const auto median = [&scratch](size_t count) {
-    const auto middle = scratch.begin() + static_cast<std::ptrdiff_t>(count / 2);
-    std::nth_element(scratch.begin(), middle, scratch.begin() + static_cast<std::ptrdiff_t>(count));
-    return *middle;
-  };
   for (size_t c = 0; c < width; ++c) {
     turns[c] = std::atan2(double(model.sin[c]), double(model.cos[c])) / 6.283185307179586;
     if (c > 0) {
@@ -1491,7 +1482,7 @@ V6SpinColumnTable stepV6SpinColumns(const V6SpinModel& model, int shift) {
       scratch[c - 1] -= std::nearbyint(scratch[c - 1]);
     }
   }
-  double step = width > 1 ? median(width - 1) : 0.0;
+  double step = width > 1 ? median(std::span(scratch).first(width - 1)) : 0.0;
   for (size_t c = 1; c < width; ++c) {  // whole turns: the ones nearest to the step before
     turns[c] += std::nearbyint(turns[c - 1] + step - turns[c]);
   }
@@ -1504,12 +1495,12 @@ V6SpinColumnTable stepV6SpinColumns(const V6SpinModel& model, int shift) {
       }
     };
     offsets();
-    const double middle = median(width);
+    const double middle = median(scratch);
     offsets();
     for (double& value : scratch) {
       value = std::fabs(value - middle);
     }
-    const double limit = std::max(3.0 * median(width), 1e-9);
+    const double limit = std::max(3.0 * median(scratch), 1e-9);
     double n = 0.0, sum_c = 0.0, sum_t = 0.0;
     const auto near = [&](size_t c) { return std::fabs(turns[c] - step * static_cast<double>(c) - middle) <= limit; };
     for (size_t c = 0; c < width; ++c) {
