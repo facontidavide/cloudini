@@ -391,7 +391,7 @@ float refinedResolution(const PointField& field, float resolution, ConstBufferVi
   uint64_t gcd = 0;
   double gcd_value = 0.0;
   double inv_gcd = 0.0;
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
   size_t next = 0;  // where to try skip_multiples() again
   // FLOAT32, 4 values per step while they are all multiples of the divisor found so far: the arithmetic of the
   // loop below. Returns how many of the values from `i` it has handled; the loop takes over at the first group
@@ -434,7 +434,7 @@ float refinedResolution(const PointField& field, float resolution, ConstBufferVi
   };
 #endif
   for (size_t i = 0; i < points; ++i) {
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
     if (i >= next && gcd != 0 && field.type == FieldType::FLOAT32) {
       i += skip_multiples(i);
       next = i + 4;  // not again before the group it stopped at is done
