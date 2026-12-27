@@ -79,7 +79,7 @@ cmake --build build_release --parallel
 
 ### Debug Build with Sanitizers
 ```bash
-cmake -B build_debug -S cloudini_lib -DCMAKE_BUILD_TYPE=Debug
+cmake -B build_debug -S cloudini_lib -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS='-fsanitize=address,undefined'
 cmake --build build_debug --parallel
 ```
 
@@ -523,11 +523,14 @@ void callback(std::shared_ptr<rclcpp::SerializedMessage> msg) {
 ## Development Notes
 
 - Uses CPM for dependency management - set `CPM_SOURCE_CACHE` environment variable to avoid re-downloading
-- Supports SSE4.1 optimizations on x86_64; 64-bit ARM runs the same code through the sse2neon translation header
+- Supports SSE4.1 optimizations on x86_64; 64-bit ARM runs the code under `CLOUDINI_SSE41` (the V6 codec, the
+  integer sections, the resolution refinement) through the sse2neon translation header
   (`CLOUDINI_ARM_SIMD=ON`, downloaded at configure time; without network pass `-DSSE2NEON_INCLUDE_DIR=<folder>`).
+  The V4/V5 xyz encoder (`FieldEncoderFloatN_Lossy`) is still scalar there.
   Write SIMD code under `CLOUDINI_SSE41` from the internal `src/simd.hpp`; the encoded bytes must stay the same on
   both (`scripts/bench_arm.sh` prints speed and hashes)
-- Address sanitizer enabled automatically in Debug builds on GCC/Clang
+- No build type enables the sanitizers (the block in `cloudini_lib/CMakeLists.txt` is commented out): pass
+  `-DCMAKE_CXX_FLAGS='-fsanitize=address,undefined'`
 - Custom intrinsics for SIMD operations in `include/cloudini_lib/intrinsics.hpp`
 - Field encoders support both lossy (quantized floats) and lossless compression modes
 
@@ -675,7 +678,9 @@ src/
 ├── v4_codec.cpp              # V4 point-by-point codec
 ├── v5_codec.cpp              # V5 adaptive integer sections
 ├── v6_codec.cpp              # V6 residual streams (see docs/v6_format.html)
-├── varint_block.hpp          # SSE4.1 block varint unpacking used by the V5/V6 decoders
+├── varint_block.hpp          # SSE4.1 kernels: 4 varints per step, packed (V5/V6 encoders) and unpacked (decoders)
+├── varint_block.cpp          # Reader of a whole varint stream, built on them
+├── simd.hpp                  # CLOUDINI_SSE41 and the intrinsics: SSE4.1, or sse2neon on 64-bit ARM
 ├── field_encoder.cpp         # Encoder implementations (FloatN, Int, XOR)
 ├── field_decoder.cpp         # Decoder implementations
 ├── ros_msg_utils.cpp         # ROS message utilities

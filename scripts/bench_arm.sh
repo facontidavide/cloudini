@@ -16,19 +16,7 @@ CPU=${2:-$(($(nproc) - 1))}
 OUT=$REPO/build_arm
 mkdir -p "$OUT"
 
-python3 - "$DATA" "$REPO" > "$OUT/manifest.txt" <<'PY'
-import glob, json, os, sys
-data, repo = sys.argv[1:]
-for meta in sorted(glob.glob(os.path.join(data, "*", "meta.json"))):
-    folder = os.path.dirname(meta)
-    j = json.load(open(meta))
-    print("D", os.path.basename(folder), j["point_step"], j["name"])
-    for f in j["fields"]:
-        print("F", f["offset"], f["type"], f["name"])
-    for f in j["frames"]:
-        print("C", f["width"], f["height"], os.path.join(folder, f["file"]))
-print("H hesai", os.path.join(repo, "cloudini_lib", "samples", "dds_message.bin"), "Hesai sample")
-PY
+python3 "$REPO/scripts/regenerate_readme_plots.py" --data "$DATA" --manifest "$OUT/manifest.txt"
 
 for simd in ON OFF; do
   name=${simd,,}

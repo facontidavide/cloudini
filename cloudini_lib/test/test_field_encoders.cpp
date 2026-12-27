@@ -517,7 +517,6 @@ TEST(FieldEncoders, FloatGorilla_EdgeCases_Float32) {
       input, /*chunk_points=*/input.size() + 1, 7);
 }
 
-// Corrupted Gorilla records are rejected instead of shifting out of range.
 // The bytes written by release 1.5.1.
 TEST(FieldEncoders, FloatGorilla_SameBytesAsRelease) {
   using namespace Cloudini;
@@ -544,6 +543,7 @@ TEST(FieldEncoders, FloatGorilla_SameBytesAsRelease) {
        0x00}));
 }
 
+// Corrupted Gorilla records are rejected instead of shifting out of range.
 TEST(FieldEncoders, FloatGorilla_RejectsInvalidWindows) {
   using namespace Cloudini;
   auto decodeSecond = [](std::vector<uint8_t> record) {
