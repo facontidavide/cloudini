@@ -392,12 +392,10 @@ float refinedResolution(const PointField& field, float resolution, ConstBufferVi
   double gcd_value = 0.0;
   double inv_gcd = 0.0;
 #if defined(CLOUDINI_SSE41)
-  size_t next = 0;  // where to try skip_multiples() again
   // FLOAT32, 4 values per step while they are all multiples of the divisor found so far: the arithmetic of the
-  // loop below. Returns how many of the values from `i` it has handled; the loop takes over at the first group
-  // with a NaN, a value out of range or a new divisor.
+  // loop below. Returns the first value it has not handled; the loop takes over there, at a group with a NaN, a
+  // value out of range or a new divisor.
   auto skip_multiples = [&](size_t i) {
-    const size_t start = i;
     const __m128d abs_mask = _mm_castsi128_pd(_mm_set1_epi64x(std::numeric_limits<int64_t>::max()));
     const __m128d inv_res = _mm_set1_pd(inv_resolution), limit = _mm_set1_pd(9.0e15);
     const __m128d g = _mm_set1_pd(gcd_value), inv_g = _mm_set1_pd(inv_gcd);
@@ -430,42 +428,41 @@ float refinedResolution(const PointField& field, float resolution, ConstBufferVi
     };
     max_abs_value = fold(max_abs_value, largest_value);
     max_quantized = fold(max_quantized, largest_quantized);
-    return i - start;
+    return i;
   };
 #endif
-  for (size_t i = 0; i < points; ++i) {
+  size_t i = 0;
+  while (i < points) {
 #if defined(CLOUDINI_SSE41)
-    if (i >= next && gcd != 0 && field.type == FieldType::FLOAT32) {
-      i += skip_multiples(i);
-      next = i + 4;  // not again before the group it stopped at is done
-      if (i >= points) {
-        break;
-      }
+    if (gcd != 0 && field.type == FieldType::FLOAT32) {
+      i = skip_multiples(i);
     }
 #endif
-    const double value = value_at(i);
-    if (std::isnan(value)) {
-      continue;
+    for (const size_t end = std::min(points, i + 4); i < end; ++i) {
+      const double value = value_at(i);
+      if (std::isnan(value)) {
+        continue;
+      }
+      if (!std::isfinite(value)) {
+        return resolution;
+      }
+      const double quantized = std::fabs(std::nearbyint(value * inv_resolution));
+      if (quantized >= 9.0e15) {  // beyond the exact integers of a double
+        return resolution;
+      }
+      max_abs_value = std::max(max_abs_value, std::fabs(value));
+      max_quantized = std::max(max_quantized, quantized);
+      // cheap divisibility test first; a real gcd only when it fails
+      if (gcd != 0 && std::nearbyint(quantized * inv_gcd) * gcd_value == quantized) {
+        continue;
+      }
+      gcd = std::gcd(gcd, static_cast<uint64_t>(quantized));
+      if (gcd == 1) {
+        return resolution;
+      }
+      gcd_value = static_cast<double>(gcd);
+      inv_gcd = 1.0 / gcd_value;
     }
-    if (!std::isfinite(value)) {
-      return resolution;
-    }
-    const double quantized = std::fabs(std::nearbyint(value * inv_resolution));
-    if (quantized >= 9.0e15) {  // beyond the exact integers of a double
-      return resolution;
-    }
-    max_abs_value = std::max(max_abs_value, std::fabs(value));
-    max_quantized = std::max(max_quantized, quantized);
-    // cheap divisibility test first; a real gcd only when it fails
-    if (gcd != 0 && std::nearbyint(quantized * inv_gcd) * gcd_value == quantized) {
-      continue;
-    }
-    gcd = std::gcd(gcd, static_cast<uint64_t>(quantized));
-    if (gcd == 1) {
-      return resolution;
-    }
-    gcd_value = static_cast<double>(gcd);
-    inv_gcd = 1.0 / gcd_value;
   }
   if (gcd <= 1) {
     return resolution;

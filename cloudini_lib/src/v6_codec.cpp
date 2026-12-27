@@ -1714,8 +1714,8 @@ bool decodeV6GeometryBlocks(
 bool decodeV6FloatColumnBlocks(
     ConstBufferView& input, uint8_t* points, size_t point_step, uint32_t offset, float resolution, size_t n) {
   const uint8_t* stream_end = nullptr;
-  int32_t* const q = readVarintColumn(input, n, stream_end);
-  if (!q) {
+  int32_t* const q = threadVarintColumn(n + 4);
+  if (!readVarintColumn(input, n, q, stream_end)) {
     return false;
   }
   uint8_t* const out = offset == kDecodeButSkipStore ? nullptr : points + offset;

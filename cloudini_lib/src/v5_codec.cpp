@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -651,11 +652,7 @@ constexpr size_t kCommittedBlockPoints = 512;
 template <typename T>
 size_t appendDeltaVarints4(const uint8_t* ptr, size_t step, size_t count, int64_t& prev, uint8_t*& out) {
   static_assert(sizeof(T) <= 4);
-  auto read = [](const uint8_t* p) {
-    T value;
-    std::memcpy(&value, p, sizeof(T));
-    return static_cast<int32_t>(value);
-  };
+  auto read = [](const uint8_t* p) { return static_cast<int32_t>(ToInt64<T>(p)); };
   const __m128i none = _mm_setzero_si128();
   const __m128i order = _mm_set1_epi32(std::is_same_v<T, uint32_t> ? std::numeric_limits<int32_t>::min() : 0);
   __m128i last = _mm_set1_epi32(static_cast<int32_t>(prev));  // the value before each group, in lane 3
@@ -683,8 +680,8 @@ size_t appendDeltaVarints4(const uint8_t* ptr, size_t step, size_t count, int64_
 }
 #endif
 
-// appendCommittedValueToSection over the points [first, last) of a chunk, for a field of type T: the same
-// bytes, with the switches on the mode and on the type outside the loops.
+// appendCommittedValueToSection over the points [first, last) of a chunk, at most kCommittedBlockPoints, for a
+// field of type T: the same bytes, with the switches on the mode and on the type outside the loops.
 template <typename T>
 void appendCommittedRangeT(
     V5AdaptiveIntField& field, const uint8_t* points, size_t point_step, size_t first, size_t last) {
@@ -692,28 +689,25 @@ void appendCommittedRangeT(
   switch (field.committed_mode) {
     case AdaptiveIntMode::DeltaVarint: {
       int64_t prev = field.stream_prev_value;
+      const size_t count = last - first;
+      assert(count <= kCommittedBlockPoints);
       uint8_t block[kCommittedBlockPoints * kMaxVarintBytes];  // not zero-filled, unlike a resized vector
-      while (first < last) {
-        const size_t count = std::min(last - first, kCommittedBlockPoints);
-        uint8_t* out = block;
-        size_t i = 0;
-        while (i < count) {
+      uint8_t* out = block;
+      size_t i = 0;
+      while (i < count) {
 #if defined(CLOUDINI_SSE41)
-          if constexpr (sizeof(T) <= 4) {
-            i += appendDeltaVarints4<T>(ptr + i * point_step, point_step, count - i, prev, out);
-          }
-#endif
-          // the values the block coder left: the last ones, or a group with a large difference
-          for (const size_t end = std::min(count, i + 4); i < end; ++i) {
-            const int64_t value = ToInt64<T>(ptr + i * point_step);
-            out += encodeVarint64(wrappingDiff(value, prev), out);
-            prev = value;
-          }
+        if constexpr (sizeof(T) <= 4) {
+          i += appendDeltaVarints4<T>(ptr + i * point_step, point_step, count - i, prev, out);
         }
-        field.section_bytes.insert(field.section_bytes.end(), block, out);
-        first += count;
-        ptr += count * point_step;
+#endif
+        // the values the block coder left: the last ones, or a group with a large difference
+        for (const size_t end = std::min(count, i + 4); i < end; ++i) {
+          const int64_t value = ToInt64<T>(ptr + i * point_step);
+          out += encodeVarint64(wrappingDiff(value, prev), out);
+          prev = value;
+        }
       }
+      field.section_bytes.insert(field.section_bytes.end(), block, out);
       field.stream_prev_value = prev;
     } break;
     case AdaptiveIntMode::DeltaRle:
@@ -833,8 +827,6 @@ void appendBufferedSection(const V5AdaptiveIntField& field, BufferView& out) {
 void prepareAdaptiveIntFieldForChunk(V5AdaptiveIntField& field, size_t points_in_chunk) {
   field.values.clear();
   field.raw_values.clear();
-  field.palette.clear();
-  field.palette_indexes.clear();
   field.section_bytes.clear();
   field.streaming_section = false;
 
@@ -1353,6 +1345,10 @@ void AdaptiveIntSectionsEncoder::encodeChunk(
 #if defined(CLOUDINI_SSE41)
 namespace {
 
+bool isStored(const V5AdaptiveIntField& field) {
+  return field.offset != kDecodeButSkipStore;
+}
+
 // Delta-varint sections of values of at most 4 bytes, unpacked into columns and stored together, so that the
 // points of a chunk (1.5 MB for an Ouster) are swept once and not once per field.
 class DeferredDeltaVarints {
@@ -1360,18 +1356,21 @@ class DeferredDeltaVarints {
   DeferredDeltaVarints(uint8_t* points, size_t point_step, size_t count)
       : points_(points), point_step_(point_step), count_(count) {}
 
-  // Unpacks the section at the start of `input`, after its mode byte. False, with `input` untouched, when it must
-  // be decoded value by value: a varint longer than 4 bytes, or a malformed stream.
+  // Unpacks the section at the start of `input`. False, with `input` untouched, when it must be decoded value by
+  // value: another mode, 8-byte or skipped values, a varint longer than 4 bytes, or a malformed stream.
   bool add(const V5AdaptiveIntField& field, ConstBufferView& input) {
+    if (field.bytes_per_value > 4 || !isStored(field) || input.empty() ||
+        input.data()[0] != static_cast<uint8_t>(AdaptiveIntMode::DeltaVarint)) {
+      return false;
+    }
     if (used_ == columns_.size()) {
       store();
     }
     int32_t* const diffs = threadVarintColumn(columns_.size() * (count_ + 4)) + used_ * (count_ + 4);
     const uint8_t* stream_end = nullptr;
-    if (!readVarintStream(input.data(), input.data() + input.size(), count_, diffs, stream_end)) {
+    if (!readVarintColumn(ConstBufferView(input.data() + 1, input.size() - 1), count_, diffs, stream_end)) {
       return false;
     }
-    std::memset(diffs + count_, 0, 4 * sizeof(int32_t));
     columns_[used_++] = {diffs, field.offset, field.bytes_per_value, _mm_setzero_si128()};
     input.trim_front(static_cast<size_t>(stream_end - input.data()));
     return true;
@@ -1424,10 +1423,6 @@ class DeferredDeltaVarints {
   size_t used_ = 0;
 };
 
-bool isStored(const V5AdaptiveIntField& field) {
-  return field.offset != kDecodeButSkipStore;
-}
-
 // The stored integer fields are inside the points and do not overlap: the order in which they are stored is free.
 bool haveSeparateBytes(const std::vector<V5AdaptiveIntField>& fields, size_t point_step) {
   auto end = [](const V5AdaptiveIntField& f) { return uint64_t{f.offset} + f.bytes_per_value; };
@@ -1455,26 +1450,24 @@ void DecodeAdaptiveIntSections(
   const std::vector<V5AdaptiveIntField> fields = getV5AdaptiveFields(info);
 #if defined(CLOUDINI_SSE41)
   constexpr size_t kMaxFields = 64;  // the test for overlaps is quadratic
-  if (g_block_decoders && fields.size() <= kMaxFields && haveSeparateBytes(fields, point_step)) {
-    DeferredDeltaVarints deferred(points, point_step, count);
-    for (const auto& field : fields) {
-      if (field.bytes_per_value <= 4 && isStored(field) && !input.empty() &&
-          input.data()[0] == static_cast<uint8_t>(AdaptiveIntMode::DeltaVarint)) {
-        ConstBufferView section(input.data() + 1, input.size() - 1);
-        if (deferred.add(field, section)) {
-          input = section;
-          continue;
-        }
-      }
-      decodeV5AdaptiveIntSection(field, input, points, point_step, count);
-    }
-    deferred.store();
-    return;
-  }
+  // otherwise every section is stored before the next one is decoded: a later field overwrites an earlier one
+  const bool separate = fields.size() <= kMaxFields && haveSeparateBytes(fields, point_step);
+  DeferredDeltaVarints deferred(points, point_step, count);
 #endif
   for (const auto& field : fields) {
+#if defined(CLOUDINI_SSE41)
+    if (g_block_decoders && deferred.add(field, input)) {
+      if (!separate) {
+        deferred.store();
+      }
+      continue;
+    }
+#endif
     decodeV5AdaptiveIntSection(field, input, points, point_step, count);
   }
+#if defined(CLOUDINI_SSE41)
+  deferred.store();
+#endif
 }
 
 }  // namespace Cloudini::detail

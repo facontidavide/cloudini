@@ -80,32 +80,25 @@ CLOUDINI_FORCE_INLINE uint8_t* writeVarints4(__m128i residual, __m128i marker, _
   const __m128i ge2 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x7F));
   const __m128i ge3 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x3FFF));
   const __m128i ge4 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x1FFFFF));
+  // the first 3 groups of 7 bits into bytes, with the continuation bits of the first 2
+  const __m128i groups = _mm_or_si128(
+      _mm_and_si128(code, _mm_set1_epi32(0x7F)), _mm_or_si128(
+                                                     _mm_and_si128(_mm_slli_epi32(code, 1), _mm_set1_epi32(0x7F00)),
+                                                     _mm_and_si128(_mm_slli_epi32(code, 2), _mm_set1_epi32(0x7F0000))));
+  const __m128i more =
+      _mm_or_si128(_mm_and_si128(ge2, _mm_set1_epi32(0x80)), _mm_and_si128(ge3, _mm_set1_epi32(0x8000)));
+  const __m128i bytes = _mm_or_si128(groups, more);
   if (_mm_movemask_epi8(_mm_or_si128(ge4, skip)) == 0) {  // the common case: 1 to 3 bytes each
-    const __m128i groups = _mm_or_si128(
-        _mm_and_si128(code, _mm_set1_epi32(0x7F)),
-        _mm_or_si128(
-            _mm_and_si128(_mm_slli_epi32(code, 1), _mm_set1_epi32(0x7F00)),
-            _mm_and_si128(_mm_slli_epi32(code, 2), _mm_set1_epi32(0x7F0000))));
-    const __m128i more =
-        _mm_or_si128(_mm_and_si128(ge2, _mm_set1_epi32(0x80)), _mm_and_si128(ge3, _mm_set1_epi32(0x8000)));
     const int longer = _mm_movemask_ps(_mm_castsi128_ps(ge2)) | (_mm_movemask_ps(_mm_castsi128_ps(ge3)) << 4);
     const VarintPack& pack = kShortVarintPacks[static_cast<size_t>(longer)];
     _mm_storeu_si128(
         reinterpret_cast<__m128i*>(out),
-        _mm_shuffle_epi8(
-            _mm_or_si128(groups, more), _mm_load_si128(reinterpret_cast<const __m128i*>(pack.shuffle))));
+        _mm_shuffle_epi8(bytes, _mm_load_si128(reinterpret_cast<const __m128i*>(pack.shuffle))));
     return out + pack.total;
   }
-  // 7-bit groups into bytes
-  const __m128i bytes = _mm_or_si128(
-      _mm_or_si128(
-          _mm_and_si128(code, _mm_set1_epi32(0x7F)), _mm_and_si128(_mm_slli_epi32(code, 1), _mm_set1_epi32(0x7F00))),
-      _mm_or_si128(
-          _mm_and_si128(_mm_slli_epi32(code, 2), _mm_set1_epi32(0x7F0000)),
-          _mm_and_si128(_mm_slli_epi32(code, 3), _mm_set1_epi32(0x7F000000))));
-  const __m128i continuation = _mm_or_si128(
-      _mm_and_si128(ge2, _mm_set1_epi32(0x80)),
-      _mm_or_si128(_mm_and_si128(ge3, _mm_set1_epi32(0x8000)), _mm_and_si128(ge4, _mm_set1_epi32(0x800000))));
+  // the 4th group, and the continuation bit of the 3rd
+  const __m128i fourth = _mm_or_si128(
+      _mm_and_si128(_mm_slli_epi32(code, 3), _mm_set1_epi32(0x7F000000)), _mm_and_si128(ge4, _mm_set1_epi32(0x800000)));
   // length 1 to 4 (compare masks are -1), 0 where skipped
   __m128i len = _mm_sub_epi32(_mm_sub_epi32(_mm_sub_epi32(_mm_set1_epi32(1), ge2), ge3), ge4);
   len = _mm_andnot_si128(skip, len);
@@ -113,8 +106,8 @@ CLOUDINI_FORCE_INLINE uint8_t* writeVarints4(__m128i residual, __m128i marker, _
   const __m128i sum2 = _mm_add_epi32(weighted, _mm_shuffle_epi32(weighted, _MM_SHUFFLE(1, 0, 3, 2)));
   const int index = _mm_cvtsi128_si32(_mm_add_epi32(sum2, _mm_shuffle_epi32(sum2, _MM_SHUFFLE(2, 3, 0, 1))));
   const VarintPack& pack = kVarintPacks[static_cast<size_t>(index)];
-  const __m128i packed = _mm_shuffle_epi8(
-      _mm_or_si128(bytes, continuation), _mm_load_si128(reinterpret_cast<const __m128i*>(pack.shuffle)));
+  const __m128i packed =
+      _mm_shuffle_epi8(_mm_or_si128(bytes, fourth), _mm_load_si128(reinterpret_cast<const __m128i*>(pack.shuffle)));
   _mm_storeu_si128(reinterpret_cast<__m128i*>(out), packed);
   return out + pack.total;
 }
@@ -289,23 +282,22 @@ bool readSingleByteVarints(const uint8_t*& ptr, const uint8_t* readable_end, siz
 bool readVarintStream(
     const uint8_t* begin, const uint8_t* readable_end, size_t count, int32_t* out, const uint8_t*& stream_end);
 
-// The int32 column of this thread that the block decoders unpack a section into, one for all of them (a
-// section is decoded before the next one is read).
+// The int32 column of this thread that the block decoders unpack a section into, one for all of them: its
+// contents last until the next call. DecodeAdaptiveIntSections divides it among up to 8 sections.
 inline int32_t* threadVarintColumn(size_t count) {
   thread_local ScratchArray<int32_t> column;
   return column.ensure(count);
 }
 
-// The `count` varints of the stream at the start of `input`, which may go on after the stream, into the column
-// of this thread, followed by 4 zeros (the last group of 4 values may be partial). Null when the stream must be
-// decoded value by value; otherwise `stream_end` is its end.
-inline int32_t* readVarintColumn(ConstBufferView input, size_t count, const uint8_t*& stream_end) {
-  int32_t* const column = threadVarintColumn(count + 4);
+// The `count` varints of the stream at the start of `input`, which may go on after the stream, into `column`,
+// followed by 4 zeros (the last group of 4 values may be partial). False when the stream must be decoded value
+// by value; otherwise `stream_end` is its end.
+inline bool readVarintColumn(ConstBufferView input, size_t count, int32_t* column, const uint8_t*& stream_end) {
   if (!readVarintStream(input.data(), input.data() + input.size(), count, column, stream_end)) {
-    return nullptr;
+    return false;
   }
   std::memset(column + count, 0, 4 * sizeof(int32_t));
-  return column;
+  return true;
 }
 
 // Running sums of the 4 values of `x`, added to lane 3 of `carry`, which then holds the last sum in every
