@@ -70,8 +70,6 @@ constexpr size_t kV6GeometryFields = 3;
 constexpr size_t kV6MaxLag = 2100;
 // The predictor of a chunk is chosen on its first kV6ProbePoints points.
 constexpr size_t kV6ProbePoints = 4096;
-// The lag is detected on the first points of the first chunk.
-constexpr size_t kV6LagDetectPoints = 8192;
 // Quantized values beyond this magnitude make the chunk store its geometry raw.
 constexpr double kV6MaxQuantized = 1125899906842624.0;  // 2^50
 // Values that quantize within this magnitude are quantized in float precision, as the V4 FloatN
@@ -289,6 +287,16 @@ struct V6PointQuantized {
 };
 
 #if defined(CLOUDINI_SSE41)
+// The int32 of 4 values that are already integers, below 2^31 in magnitude.
+CLOUDINI_FORCE_INLINE __m128i roundedToInt32x4(__m128 v) {
+#if defined(__aarch64__)
+  // sse2neon's _mm_cvtps_epi32 calls fegetround() and patches out-of-range lanes: neither is needed here
+  return vreinterpretq_s64_s32(vcvtnq_s32_f32(v));
+#else
+  return _mm_cvtps_epi32(v);
+#endif
+}
+
 // x, y, z of a point in lanes 0-2, 0 in lane 3.
 CLOUDINI_FORCE_INLINE __m128 loadV6Xyz(const V6Geometry& geometry, const uint8_t* point) {
   if (geometry.contiguous) {
@@ -830,6 +838,7 @@ void buildV6Streams(const V6ChunkGeometry& chunk, size_t count, V6Predictor pred
 
 // Lag between a point and "the same laser one firing earlier": the lag with the smallest mean distance
 // between points i and i - lag, on a sample of the first points of the chunk.
+// The sample of --viz (dropPaysOnSample in ros_msg_utils.cpp) relies on the lag being detected on these points.
 size_t detectV6Lag(const V6ChunkGeometry& chunk) {
   const size_t n = std::min<size_t>(chunk.points, kV6LagDetectPoints);
   if (n < 64) {
@@ -1064,10 +1073,6 @@ struct V6EncoderScratch {
 };
 
 namespace {
-
-// Probe the lag, the predictors, the mask kind and the modes of the integer fields again every
-// kV6ReprobeInterval clouds.
-constexpr uint32_t kV6ReprobeInterval = 16;
 
 // Encodes the chunks of one cloud. The lag, the predictor and mask kind of each chunk, and the modes of the
 // integer fields come from the previous clouds of the stream (V6EncoderState), which may have another size:
@@ -1431,7 +1436,7 @@ void decodeV6Geometry(
   }
 }
 
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+#if defined(CLOUDINI_SSE41)
 //------------------------------------------------------------------------------------------
 // Block decoder: the encoder's block coder in reverse, in phases over the chunk.
 //
@@ -1763,7 +1768,7 @@ void decodeV6GeometrySection(
     }
     return;
   }
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+#if defined(CLOUDINI_SSE41)
   const bool decoded =
       g_block_decoders && withV6Predictor(header.predictor, [&](auto predictor_tag) {
         return decodeV6GeometryBlocks<decltype(predictor_tag)::value>(header, geometry, input, points, point_step, n);
@@ -1844,7 +1849,7 @@ void decodeV6RegularFields(
     if (mode == static_cast<uint8_t>(V6GeometryMode::Raw)) {
       readRawFloatColumn(input, points, info.point_step, field.offset, n);
     } else if (mode == static_cast<uint8_t>(V6GeometryMode::Predicted)) {
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+#if defined(CLOUDINI_SSE41)
       if (g_block_decoders &&
           decodeV6FloatColumnBlocks(input, points, info.point_step, field.offset, *field.resolution, n)) {
         continue;

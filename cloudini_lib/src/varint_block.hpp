@@ -31,7 +31,6 @@
 namespace Cloudini::detail {
 
 #if defined(CLOUDINI_SSE41)
-#define CLOUDINI_HAS_VARINT_BLOCKS 1
 
 //------------------------------------------------------------------------------------------
 // Block encoding: 4 varints with one byte shuffle.

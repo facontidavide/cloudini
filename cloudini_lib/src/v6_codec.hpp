@@ -28,6 +28,12 @@
 
 namespace Cloudini::detail {
 
+// The lag is detected on the first points of the first chunk.
+constexpr size_t kV6LagDetectPoints = 8192;
+// The lag, the predictors, the mask kind and the modes of the integer fields are probed again every this many
+// clouds.
+constexpr uint32_t kV6ReprobeInterval = 16;
+
 // V6 (opt-in with EncodingInfo::version = 6): geometry predicted from the best neighbour, invalid-point
 // mask, one stream per field. Requires LOSSY and x, y, z as the first three FLOAT32 fields with a
 // resolution in (0, 1e18); other version-6 clouds use the V5 chunk layout (the decoder decides the same way).

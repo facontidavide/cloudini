@@ -28,7 +28,7 @@
 
 using namespace Cloudini;
 
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+#if defined(CLOUDINI_SSE41)
 // The packing of 4 varints against encodeVarint64, for every combination of codes around each change of length.
 TEST(VarintBlock, FourVarintsPackedAsOneByOne) {
   const uint32_t codes[] = {1,      2,        0x7F,     0x80,     0x81,     0x3FFF,

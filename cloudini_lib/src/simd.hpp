@@ -26,21 +26,3 @@
 #define CLOUDINI_SSE41 1
 #include <sse2neon.h>
 #endif
-
-#if defined(CLOUDINI_SSE41)
-#include "codec_common.hpp"
-
-namespace Cloudini::detail {
-
-// The int32 of 4 values that are already integers, below 2^31 in magnitude.
-CLOUDINI_FORCE_INLINE __m128i roundedToInt32x4(__m128 v) {
-#if defined(__aarch64__)
-  // sse2neon's _mm_cvtps_epi32 calls fegetround() and patches out-of-range lanes: neither is needed here
-  return vreinterpretq_s64_s32(vcvtnq_s32_f32(v));
-#else
-  return _mm_cvtps_epi32(v);
-#endif
-}
-
-}  // namespace Cloudini::detail
-#endif

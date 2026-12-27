@@ -644,7 +644,7 @@ void appendCommittedValueToSection(V5AdaptiveIntField& field, const uint8_t* fie
 // Committed fields are coded field by field over blocks of this many points, which stay in L1.
 constexpr size_t kCommittedBlockPoints = 512;
 
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+#if defined(CLOUDINI_SSE41)
 // The delta-varints of `count` values of type T (at most 4 bytes), `step` bytes apart, 4 per step; `prev` is the
 // value before the first one and is updated. Stops at the last values (fewer than 4) and at a group with a
 // difference of 2^26 or more in magnitude: returns the number of values coded.
@@ -698,7 +698,7 @@ void appendCommittedRangeT(
         uint8_t* out = block;
         size_t i = 0;
         while (i < count) {
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+#if defined(CLOUDINI_SSE41)
           if constexpr (sizeof(T) <= 4) {
             i += appendDeltaVarints4<T>(ptr + i * point_step, point_step, count - i, prev, out);
           }
@@ -1350,7 +1350,7 @@ void AdaptiveIntSectionsEncoder::encodeChunk(
   }
 }
 
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+#if defined(CLOUDINI_SSE41)
 namespace {
 
 // Delta-varint sections of values of at most 4 bytes, unpacked into columns and stored together, so that the
@@ -1453,7 +1453,7 @@ bool haveSeparateBytes(const std::vector<V5AdaptiveIntField>& fields, size_t poi
 void DecodeAdaptiveIntSections(
     const EncodingInfo& info, ConstBufferView& input, uint8_t* points, size_t point_step, size_t count) {
   const std::vector<V5AdaptiveIntField> fields = getV5AdaptiveFields(info);
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+#if defined(CLOUDINI_SSE41)
   constexpr size_t kMaxFields = 64;  // the test for overlaps is quadratic
   if (g_block_decoders && fields.size() <= kMaxFields && haveSeparateBytes(fields, point_step)) {
     DeferredDeltaVarints deferred(points, point_step, count);

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "cloudini_lib/contrib/ankerl/unordered_dense.h"
+#include "v6_codec.hpp"
 
 namespace cloudini_ros {
 
@@ -298,18 +299,14 @@ void applyResolutionProfile(
 
 namespace {
 
-// applyVizLossyPreprocessing decides again whether dropping points pays every this many clouds of a stream,
-// as often as the V6 encoder chooses its lag and predictors.
-constexpr uint32_t kVizDecisionInterval = 16;
-
 // The sample of dropPaysOnSample has kVizSamplePoints points, in blocks spread over the cloud.
 constexpr size_t kVizSamplePoints = 8192;
 constexpr size_t kVizSampleBlocks = 4;
 // Organized clouds: a block is a tile, at most this many columns wide.
 constexpr size_t kVizMaxTileWidth = 512;
-// Other clouds: before the blocks, the points on which the V6 encoder detects its lag (kV6LagDetectPoints). When it
-// misses the period there, the cloud with all its points is much larger, and the sample must show it.
-constexpr size_t kVizHeadPoints = 8192;
+// Other clouds: before the blocks, the points on which the V6 encoder detects its lag. When it misses the period
+// there, the cloud with all its points is much larger, and the sample must show it.
+constexpr size_t kVizHeadPoints = Cloudini::detail::kV6LagDetectPoints;
 
 // Encoded size of a small cloud (ZSTD is the usual stage 2, of the encoder or of the MCAP file).
 size_t encodedSize(Cloudini::EncodingInfo info, const std::vector<uint8_t>& points, size_t width, size_t height) {
@@ -457,7 +454,8 @@ void applyVizLossyPreprocessing(RosPointCloud2& pc_info, VizPreprocessingState* 
   VizPreprocessingState single_cloud;
   VizPreprocessingState& stream = state ? *state : single_cloud;
   const bool consistent_size = uint64_t{pc_info.width} * pc_info.height == n_in;
-  const bool decide = stream.clouds % kVizDecisionInterval == 0;
+  // decided again as often as the V6 encoder chooses its lag and predictors
+  const bool decide = stream.clouds % Cloudini::detail::kV6ReprobeInterval == 0;
 
   // Leaves all the points, and the grid of an organized cloud, as they are
   const auto keepAllPoints = [&] {
