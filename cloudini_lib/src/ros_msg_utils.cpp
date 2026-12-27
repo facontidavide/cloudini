@@ -18,13 +18,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "cloudini_lib/contrib/ankerl/unordered_dense.h"
+#include "v6_codec.hpp"
 
 namespace cloudini_ros {
 
@@ -295,16 +298,144 @@ void applyResolutionProfile(
   }
 }
 
+namespace {
+
+// The sample of dropPaysOnSample has kVizSamplePoints points, in blocks spread over the cloud.
+constexpr size_t kVizSamplePoints = 8192;
+constexpr size_t kVizSampleBlocks = 4;
+// Organized clouds: a block is a tile, at most this many columns wide.
+constexpr size_t kVizMaxTileWidth = 512;
+// Other clouds: before the blocks, the points on which the V6 encoder detects its lag. When it misses the period
+// there, the cloud with all its points is much larger, and the sample must show it.
+constexpr size_t kVizHeadPoints = Cloudini::detail::kV6LagDetectPoints;
+
+// Appends the points of [first, last) that have keep[i] != 0 to `out`, one copy per run of them.
+void appendKeptPoints(
+    const uint8_t* points, size_t point_step, const std::vector<uint8_t>& keep, size_t first, size_t last,
+    std::vector<uint8_t>& out) {
+  while (first < last) {
+    if (!keep[first]) {
+      ++first;
+      continue;
+    }
+    size_t run_end = first + 1;
+    while (run_end < last && keep[run_end]) {
+      ++run_end;
+    }
+    out.insert(out.end(), points + first * point_step, points + run_end * point_step);
+    first = run_end;
+  }
+}
+
+// Encoded size of a small cloud (ZSTD is the usual stage 2, of the encoder or of the MCAP file).
+size_t encodedSize(Cloudini::EncodingInfo info, const std::vector<uint8_t>& points, size_t width, size_t height) {
+  if (points.empty()) {
+    return 0;
+  }
+  info.width = static_cast<uint32_t>(width);
+  info.height = static_cast<uint32_t>(height);
+  info.use_threads = false;
+  std::vector<uint8_t> encoded;
+  Cloudini::PointcloudEncoder(info).encode(Cloudini::ConstBufferView(points.data(), points.size()), encoded);
+  return encoded.size();
+}
+
+// True if a sample of the cloud is smaller when encoded without the points that have keep[i] == 0.
+//
+// Dropping points makes a cloud smaller only if the points cost more than the structure lost with them: V6
+// predicts a point from the one a row (or a firing) before, and integer fields such as `ring` repeat with the
+// same period. Missing returns and duplicates are cheap to code, so either side can win.
+//
+// `width` is the row width of an organized cloud, 1 otherwise.
+bool dropPaysOnSample(
+    const Cloudini::EncodingInfo& info, const uint8_t* points, const std::vector<uint8_t>& keep, size_t width,
+    bool refine_resolutions) {
+  const size_t point_step = info.point_step;
+  const size_t rows = keep.size() / width;
+  using Range = std::pair<size_t, size_t>;  // first point, number of points
+
+  std::vector<uint8_t> all, kept;
+  // Size without the dropped points minus size with all of them, for a cloud made of these ranges
+  const auto sizeChange = [&](const std::vector<Range>& ranges, size_t sample_width) {
+    all.clear();
+    kept.clear();
+    for (const auto& [first, count] : ranges) {
+      all.insert(all.end(), points + first * point_step, points + (first + count) * point_step);
+    }
+    kept.reserve(all.size());
+    for (const auto& [first, count] : ranges) {
+      appendKeptPoints(points, point_step, keep, first, first + count, kept);
+    }
+    // the same resolutions for both clouds
+    Cloudini::EncodingInfo sample_info = info;
+    if (refine_resolutions) {
+      Cloudini::RefineResolutionsToData(sample_info, Cloudini::ConstBufferView(all.data(), all.size()));
+    }
+    const size_t all_points = all.size() / point_step;
+    const size_t all_size = sample_width > 1 ? encodedSize(sample_info, all, sample_width, all_points / sample_width)
+                                             : encodedSize(sample_info, all, all_points, 1);
+    const size_t kept_size = encodedSize(sample_info, kept, kept.size() / point_step, 1);
+    return static_cast<int64_t>(kept_size) - static_cast<int64_t>(all_size);
+  };
+
+  const bool organized = width > 1;
+  const size_t head = organized ? 0 : kVizHeadPoints;
+  if (keep.size() <= head + kVizSamplePoints) {
+    return sizeChange({{0, keep.size()}}, width) < 0;
+  }
+
+  if (!organized) {
+    std::vector<Range> ranges = {{0, head}};
+    const size_t block_points = kVizSamplePoints / kVizSampleBlocks;
+    const size_t spacing = (keep.size() - head) / kVizSampleBlocks;
+    for (size_t block = 0; block < kVizSampleBlocks; ++block) {
+      ranges.emplace_back(head + block * spacing + (spacing - block_points) / 2, block_points);
+    }
+    const bool drops_points = std::any_of(ranges.begin(), ranges.end(), [&keep](const Range& range) {
+      const auto begin = keep.begin() + static_cast<std::ptrdiff_t>(range.first);
+      const auto end = begin + static_cast<std::ptrdiff_t>(range.second);
+      return std::find(begin, end, uint8_t{0}) != end;
+    });
+    // without one, both clouds of the sample are the same
+    return drops_points && sizeChange(ranges, 1) < 0;
+  }
+
+  const auto dropPaysOnTiles = [&](size_t blocks, size_t max_tile_width) {
+    const size_t tile_width = std::min(width, max_tile_width);
+    const size_t tile_rows = std::min(rows, kVizSamplePoints / blocks / tile_width);
+    std::vector<Range> tiles, first_rows;
+    for (size_t block = 0; block < blocks; ++block) {
+      const size_t center_row = (2 * block + 1) * rows / (2 * blocks);
+      const size_t first_row = std::min(center_row - std::min(center_row, tile_rows / 2), rows - tile_rows);
+      const size_t first_column = block * (width - tile_width) / (blocks - 1);
+      first_rows.emplace_back(first_row * width + first_column, tile_width);
+      for (size_t row = first_row; row < first_row + tile_rows; ++row) {
+        tiles.emplace_back(row * width + first_column, tile_width);
+      }
+    }
+    // The row above the first one of a tile is not in the sample, which penalizes the grid: subtract the cost of
+    // the first rows.
+    return sizeChange(tiles, tile_width) < sizeChange(first_rows, tile_width);
+  };
+  // The two sizes are often within a few percent and the rows (lasers) differ a lot: drop the points only if a
+  // second sample, on twice the rows, agrees. Keeping them is never larger than without the preprocessing.
+  return dropPaysOnTiles(kVizSampleBlocks, kVizMaxTileWidth) &&
+         dropPaysOnTiles(2 * kVizSampleBlocks, kVizMaxTileWidth / 2);
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // applyVizLossyPreprocessing — visualization-oriented lossy preprocessing.
 //
 // Detects the geometry triple structurally (first 3 FLOAT32 fields with
 // shared resolution and consecutive offsets {b, b+4, b+8}); never reads field
-// names. Drops NaN points, hash-deduplicates voxels at xyz resolution
-// (order-preserving — first occurrence wins), and quantizes FLOAT64 fields
-// without a resolution to 1µs. See header for full contract.
+// names. Drops NaN points and voxel duplicates at xyz resolution (hash-based,
+// order-preserving — first occurrence wins) if that makes the encoded cloud
+// smaller, and quantizes FLOAT64 fields without a resolution to 1µs. See
+// header for full contract.
 // ---------------------------------------------------------------------------
-void applyVizLossyPreprocessing(RosPointCloud2& pc_info) {
+void applyVizLossyPreprocessing(RosPointCloud2& pc_info, VizPreprocessingState* state) {
   if (pc_info.fields.size() < 3 || pc_info.point_step == 0) {
     return;
   }
@@ -336,6 +467,34 @@ void applyVizLossyPreprocessing(RosPointCloud2& pc_info) {
     return;
   }
 
+  // Quantize FLOAT64 fields without a resolution to 1µs.
+  for (auto& f : pc_info.fields) {
+    if (f.type == Cloudini::FieldType::FLOAT64 && !f.resolution.has_value()) {
+      f.resolution = 1e-6f;
+    }
+  }
+
+  // Without a state, every cloud is the first of its stream.
+  VizPreprocessingState single_cloud;
+  VizPreprocessingState& stream = state ? *state : single_cloud;
+  const bool consistent_size = uint64_t{pc_info.width} * pc_info.height == n_in;
+  // decided again as often as the V6 encoder chooses its lag and predictors
+  const bool decide = stream.clouds % Cloudini::detail::kV6ReprobeInterval == 0;
+
+  // Leaves all the points, and the grid of an organized cloud, as they are
+  const auto keepAllPoints = [&] {
+    if (!contiguous_storage.empty()) {  // without the row padding
+      pc_info.owned_data = std::move(contiguous_storage);
+      pc_info.data = Cloudini::ConstBufferView(pc_info.owned_data.data(), pc_info.owned_data.size());
+      pc_info.row_step = pc_info.point_step * pc_info.width;
+    }
+  };
+  if (!decide && !stream.drop_points && consistent_size) {
+    ++stream.clouds;
+    keepAllPoints();
+    return;
+  }
+
   // Pack the quantized voxel coordinate into a 63-bit uint64 (see
   // packVoxelKey21 above) and dedup with ankerl::unordered_dense::set —
   // an open-addressing flat hash set with single-allocation backing storage.
@@ -356,11 +515,9 @@ void applyVizLossyPreprocessing(RosPointCloud2& pc_info) {
   seen.clear();
   seen.reserve(n_in);
 
-  std::vector<uint8_t> out;
-  out.reserve(cloud_data.size());
-
-  // Single pass: NaN-drop + quantize xyz + hash-dedup + copy survivor bytes.
-  uint64_t kept = 0;
+  // Single pass: which points have a NaN/inf or a voxel already seen.
+  std::vector<uint8_t> keep(n_in, 0);
+  size_t kept = 0;
   for (size_t i = 0; i < n_in; ++i) {
     const uint8_t* p = cloud_data.data() + i * pc_info.point_step;
     float fx = 0.0f, fy = 0.0f, fz = 0.0f;
@@ -373,28 +530,37 @@ void applyVizLossyPreprocessing(RosPointCloud2& pc_info) {
     const uint64_t key = packVoxelKey21(
         static_cast<int32_t>(std::lround(fx * inv_res)), static_cast<int32_t>(std::lround(fy * inv_res)),
         static_cast<int32_t>(std::lround(fz * inv_res)));
-    if (!seen.insert(key).second) {
-      continue;  // voxel duplicate
-    }
-    const size_t before = out.size();
-    out.resize(before + pc_info.point_step);
-    std::memcpy(out.data() + before, p, pc_info.point_step);
-    ++kept;
+    keep[i] = seen.insert(key).second;
+    kept += keep[i];
   }
 
-  // Replace pc_info's data view with the new owned buffer.
+  if (consistent_size) {
+    if (kept == n_in) {  // nothing to decide
+      keepAllPoints();
+      return;
+    }
+    if (decide) {
+      Cloudini::EncodingInfo info = toEncodingInfo(pc_info);
+      info.version = stream.encoding_version;
+      stream.drop_points = dropPaysOnSample(
+          info, cloud_data.data(), keep, pc_info.height > 1 ? pc_info.width : 1, stream.refine_resolutions);
+    }
+    ++stream.clouds;
+    if (!stream.drop_points) {
+      keepAllPoints();
+      return;
+    }
+  }
+
+  // Replace pc_info's data view with a new owned buffer.
+  std::vector<uint8_t> out;
+  out.reserve(kept * pc_info.point_step);
+  appendKeptPoints(cloud_data.data(), pc_info.point_step, keep, 0, n_in, out);
   pc_info.owned_data = std::move(out);
   pc_info.data = Cloudini::ConstBufferView(pc_info.owned_data.data(), pc_info.owned_data.size());
   pc_info.width = static_cast<uint32_t>(kept);
   pc_info.height = 1;
   pc_info.row_step = pc_info.point_step * pc_info.width;
-
-  // Quantize FLOAT64 fields without a resolution to 1µs.
-  for (auto& f : pc_info.fields) {
-    if (f.type == Cloudini::FieldType::FLOAT64 && !f.resolution.has_value()) {
-      f.resolution = 1e-6f;
-    }
-  }
 }
 
 }  // namespace cloudini_ros

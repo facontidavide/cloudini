@@ -212,10 +212,8 @@ class FieldEncoderFloat_XOR : public FieldEncoder {
 // The first value is emitted raw (32 or 64 bits).
 //
 // IMPORTANT: to make the encoder composable with other byte-oriented encoders in the same
-// per-point loop (each field encoder writes to a shared output buffer), encode() flushes
-// its internal bit buffer to a byte boundary at the END of each call. This costs up to 7
-// padding bits per call but keeps each point's output contiguous per encoder.
-// flush() is retained for API symmetry but is a no-op for this class.
+// per-point loop (each field encoder writes to a shared output buffer), the bits of each value are
+// padded to whole bytes. This costs up to 7 padding bits per call.
 template <typename FloatType>
 class FieldEncoderFloat_Gorilla : public FieldEncoder {
  public:
@@ -225,15 +223,17 @@ class FieldEncoderFloat_Gorilla : public FieldEncoder {
 
   size_t encode(const ConstBufferView& point_view, BufferView& output) override;
 
-  // Flush partial bits to the next byte boundary. Returns number of bytes written.
-  size_t flush(BufferView& output) override;
+  size_t encodePoints(const uint8_t* points, size_t point_step, size_t count, BufferView& output) override;
+
+  // Nothing to flush: encode() writes whole bytes.
+  size_t flush(BufferView& /*output*/) override {
+    return 0;
+  }
 
   void reset() override {
     prev_bits_ = 0;
     prev_leading_ = kLeadingSentinel;
     prev_trailing_ = 0;
-    bit_buf_ = 0;
-    bit_count_ = 0;
     first_ = true;
   }
 
@@ -242,137 +242,20 @@ class FieldEncoderFloat_Gorilla : public FieldEncoder {
   static constexpr size_t kTypeBits = sizeof(IntType) * 8;
   static constexpr uint8_t kLeadingSentinel = 255;  // impossible-leading marker
 
-  // Writes `nbits` low bits of `bits` into the internal bit buffer, draining full bytes to `output`.
-  // Returns number of bytes written to `output`.
-  inline size_t putBits(uint64_t bits, uint8_t nbits, BufferView& output);
-
   size_t offset_;
   IntType prev_bits_ = 0;
   uint8_t prev_leading_ = kLeadingSentinel;
   uint8_t prev_trailing_ = 0;
-
-  // Internal bit accumulator: low-order bits are the earliest emitted.
-  // `bit_count_` is the number of valid bits currently held.
-  uint64_t bit_buf_ = 0;
-  uint8_t bit_count_ = 0;
-
+  // Unused. They keep the object layout of 1.5.1: programs instantiate this template too, and share its symbols
+  // with the library.
+  [[maybe_unused]] uint64_t reserved_bit_buf_ = 0;
+  [[maybe_unused]] uint8_t reserved_bit_count_ = 0;
   bool first_ = true;
 };
 
-template <typename FloatType>
-inline size_t FieldEncoderFloat_Gorilla<FloatType>::putBits(uint64_t bits, uint8_t nbits, BufferView& output) {
-  // Mask to avoid polluting upper bits (for nbits < 64).
-  if (nbits < 64) {
-    bits &= (uint64_t{1} << nbits) - 1;
-  }
-  size_t bytes_written = 0;
-
-  // If inserting `nbits` at position `bit_count_` would overflow the 64-bit accumulator,
-  // split into two halves: emit the low `space = 64 - bit_count_` bits first, drain bytes,
-  // then emit the remaining high bits.
-  uint8_t space = static_cast<uint8_t>(64 - bit_count_);
-  if (nbits > space) {
-    // Low `space` bits first.
-    const uint64_t low_mask = (space == 64) ? ~uint64_t{0} : ((uint64_t{1} << space) - 1);
-    const uint64_t low_bits = bits & low_mask;
-    bit_buf_ |= (low_bits << bit_count_);
-    bit_count_ += space;
-    // Drain full bytes (bit_count_ is now 64).
-    while (bit_count_ >= 8) {
-      output.data()[0] = static_cast<uint8_t>(bit_buf_ & 0xFF);
-      output.trim_front(1);
-      bit_buf_ >>= 8;
-      bit_count_ -= 8;
-      ++bytes_written;
-    }
-    // Remaining high bits.
-    const uint8_t remaining = static_cast<uint8_t>(nbits - space);
-    const uint64_t high_bits = bits >> space;
-    bit_buf_ |= (high_bits << bit_count_);
-    bit_count_ += remaining;
-  } else {
-    bit_buf_ |= (bits << bit_count_);
-    bit_count_ += nbits;
-  }
-
-  while (bit_count_ >= 8) {
-    output.data()[0] = static_cast<uint8_t>(bit_buf_ & 0xFF);
-    output.trim_front(1);
-    bit_buf_ >>= 8;
-    bit_count_ -= 8;
-    ++bytes_written;
-  }
-  return bytes_written;
-}
-
-template <typename FloatType>
-inline size_t FieldEncoderFloat_Gorilla<FloatType>::encode(const ConstBufferView& point_view, BufferView& output) {
-  IntType current_val_uint;
-  memcpy(&current_val_uint, point_view.data() + offset_, sizeof(IntType));
-
-  size_t bytes_written = 0;
-
-  if (first_) {
-    // Emit the first value raw, 32 or 64 bits.
-    first_ = false;
-    prev_bits_ = current_val_uint;
-    bytes_written += putBits(static_cast<uint64_t>(current_val_uint), static_cast<uint8_t>(kTypeBits), output);
-  } else {
-    const IntType xor_val = current_val_uint ^ prev_bits_;
-    prev_bits_ = current_val_uint;
-
-    if (xor_val == 0) {
-      // Same value: single '0' bit.
-      bytes_written += putBits(0, 1, output);
-    } else {
-      // Non-zero XOR: emit '1' first.
-      bytes_written += putBits(1, 1, output);
-      const uint8_t leading = static_cast<uint8_t>(std::countl_zero(static_cast<IntType>(xor_val)));
-      const uint8_t trailing = static_cast<uint8_t>(std::countr_zero(static_cast<IntType>(xor_val)));
-
-      if (prev_leading_ != kLeadingSentinel && leading >= prev_leading_ && trailing >= prev_trailing_) {
-        // Fits inside previous window.
-        bytes_written += putBits(0, 1, output);
-        const uint8_t meaningful = static_cast<uint8_t>(kTypeBits - prev_leading_ - prev_trailing_);
-        const uint64_t bits = static_cast<uint64_t>(xor_val >> prev_trailing_);
-        bytes_written += putBits(bits, meaningful, output);
-      } else {
-        // New window.
-        bytes_written += putBits(1, 1, output);
-        uint8_t stored_leading = leading;
-        if (stored_leading > 31) {
-          stored_leading = 31;
-        }
-        const uint8_t meaningful = static_cast<uint8_t>(kTypeBits - stored_leading - trailing);
-        bytes_written += putBits(static_cast<uint64_t>(stored_leading), 5, output);
-        bytes_written += putBits(static_cast<uint64_t>(meaningful - 1), 6, output);
-        const uint64_t bits = static_cast<uint64_t>(xor_val >> trailing);
-        bytes_written += putBits(bits, meaningful, output);
-        prev_leading_ = stored_leading;
-        prev_trailing_ = trailing;
-      }
-    }
-  }
-
-  // Byte-align: flush any partial byte to the output so each encode() call produces a
-  // contiguous byte stream. This is what lets the encoder compose with other byte-oriented
-  // encoders in the shared per-point output buffer.
-  if (bit_count_ > 0) {
-    output.data()[0] = static_cast<uint8_t>(bit_buf_ & 0xFF);
-    output.trim_front(1);
-    bit_buf_ = 0;
-    bit_count_ = 0;
-    ++bytes_written;
-  }
-
-  return bytes_written;
-}
-
-template <typename FloatType>
-inline size_t FieldEncoderFloat_Gorilla<FloatType>::flush(BufferView& /*output*/) {
-  // Per-call byte-alignment in encode() leaves nothing to flush at chunk boundaries.
-  return 0;
-}
+// instantiated in field_encoder.cpp
+extern template class FieldEncoderFloat_Gorilla<float>;
+extern template class FieldEncoderFloat_Gorilla<double>;
 
 //------------------------------------------------------------------------------------------
 // Specialization for points XYZ and XYZI
@@ -402,6 +285,17 @@ class FieldEncoderFloatN_Lossy : public FieldEncoder {
 };
 
 //------------------------------------------------------------------------------------------
+// The int64 of a rounded value; INT64_MIN when it is infinite or too large, so that every target writes the same
+// bytes. The conversion instruction of x86-64 gives that by itself, others do not (ARM saturates).
+template <typename FloatType>
+inline int64_t stepsToInt64(FloatType steps) {
+#if defined(__x86_64__) || defined(_M_X64)
+  return static_cast<int64_t>(steps);
+#else
+  return std::fabs(steps) < FloatType(0x1p63) ? static_cast<int64_t>(steps) : INT64_MIN;
+#endif
+}
+
 template <typename FloatType>
 inline size_t FieldEncoderFloat_Lossy<FloatType>::encode(const ConstBufferView& point_view, BufferView& output) {
   FloatType value_real;
@@ -412,7 +306,7 @@ inline size_t FieldEncoderFloat_Lossy<FloatType>::encode(const ConstBufferView& 
     output.trim_front(1);
     return 1;
   }
-  const int64_t value = static_cast<int64_t>(std::round(value_real * multiplier_));
+  const int64_t value = stepsToInt64(std::round(value_real * multiplier_));
   const int64_t delta = value - prev_value_;
   prev_value_ = value;
   auto count = encodeVarint64(delta, output.data());

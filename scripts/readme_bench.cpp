@@ -3,6 +3,7 @@
 // Built and run by scripts/regenerate_readme_plots.py:
 //
 //   readme_bench <manifest> [min_mb]      -> one JSON line per dataset
+//   readme_bench <manifest> hash          -> hashes of the encoded and decoded bytes, to compare builds
 //
 // Manifest:
 //   D <id> <point_step> <name...>      dataset
@@ -217,9 +218,37 @@ static int readme(std::vector<Dataset>& sets, double min_mb) {
   return 0;
 }
 
+// One line per dataset, version and option: FNV-1a of the encoded bytes and of the decoded bytes.
+static int hashes(std::vector<Dataset>& sets) {
+  auto add = [](uint64_t& hash, const std::vector<uint8_t>& bytes) {
+    for (const uint8_t byte : bytes) hash = (hash ^ byte) * 1099511628211ull;
+  };
+  for (auto& d : sets) {
+    for (int version : {4, 5, 6}) {
+      for (bool refine : {false, true}) {
+        for (auto c : {CompressionOption::NONE, CompressionOption::LZ4, CompressionOption::ZSTD}) {
+          Config cfg{"hash", c, refine, version};
+          uint64_t encoded = 14695981039346656037ull, decoded = encoded;
+          std::vector<uint8_t> enc, dec;
+          for (auto& fr : d.frames) {
+            encodeFrame(cfg, d, fr, enc);
+            decodeFrame(enc, dec);
+            add(encoded, enc);
+            add(decoded, dec);
+          }
+          std::cout << d.id << " V" << version << (refine ? " refined" : " plain") << " stage2=" << int(c) << std::hex
+                    << " encoded=" << encoded << " decoded=" << decoded << std::dec << std::endl;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
   try {
     auto sets = loadManifest(argv[1]);
+    if (argc > 2 && std::string(argv[2]) == "hash") return hashes(sets);
     return readme(sets, argc > 2 ? std::stod(argv[2]) : 128);
   } catch (const std::exception& e) {
     std::cerr << "ERROR: " << e.what() << "\n";

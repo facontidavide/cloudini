@@ -208,10 +208,22 @@ void convertPointCloud2ToCompressedCloud(
 void convertCompressedCloudToPointCloud2(const RosPointCloud2& pc_info, std::vector<uint8_t>& pc2_dds_msg);
 
 /**
+ * @brief How applyVizLossyPreprocessing treats a stream of clouds (e.g. one topic).
+ *
+ * Set the first two members to what the encoder will use; the others belong to the preprocessing.
+ */
+struct VizPreprocessingState {
+  uint8_t encoding_version = Cloudini::kEncodingVersion;
+  bool refine_resolutions = true;  // as in convertPointCloud2ToCompressedCloud
+
+  bool drop_points = true;  // the last decision
+  uint32_t clouds = 0;      // clouds that followed a decision; the next one is taken every 16 clouds
+};
+
+/**
  * @brief Visualization-oriented lossy preprocessing applied in place.
  *
- * Bundles three lossy operations that approximately halve output size on
- * real LIDAR after stage-2 ZSTD, while preserving every declared field:
+ * Bundles three lossy operations that preserve every declared field:
  *   1. NaN drop. Points whose geometry triple (xyz) contains NaN/inf are
  *      removed.
  *   2. Voxel dedup (1mm resolution by default — uses xyz fields' resolution).
@@ -222,14 +234,26 @@ void convertCompressedCloudToPointCloud2(const RosPointCloud2& pc_info, std::vec
  *      typically per-point `timestamp` / `time` fields stored as
  *      seconds-since-epoch FLOAT64.
  *
- * Modifies pc_info in place: rewrites pc_info.owned_data with the cleaned
- * point bytes, points pc_info.data at it, updates pc_info.width to the new
- * point count, and sets resolution=1µs on FLOAT64 fields without one.
+ * 1 and 2 are applied together, and only if they make the encoded cloud
+ * smaller: removing points from a complete grid (an organized cloud, or one
+ * stored firing by firing) breaks the regular spacing that the encoder uses
+ * to predict a point from the row or firing before, which can cost more than
+ * the points. The decision encodes small samples of the cloud with and
+ * without them. If not applied, the cloud keeps all its points, its width and
+ * its height.
+ *
+ * Modifies pc_info in place: sets resolution=1µs on FLOAT64 fields without
+ * one and, if points are removed, rewrites pc_info.owned_data with the
+ * remaining ones, points pc_info.data at it and sets width to the new point
+ * count and height to 1.
  *
  * No-op if pc_info has no geometry triple. The triple is detected
  * structurally (first 3 FLOAT32 fields with shared resolution and consecutive
  * offsets {b, b+4, b+8}); the field names are never read.
+ *
+ * @param pc_info The cloud
+ * @param state Optional: one per stream, to take the decision every 16 clouds instead of on every cloud
  */
-void applyVizLossyPreprocessing(RosPointCloud2& pc_info);
+void applyVizLossyPreprocessing(RosPointCloud2& pc_info, VizPreprocessingState* state = nullptr);
 
 }  // namespace cloudini_ros

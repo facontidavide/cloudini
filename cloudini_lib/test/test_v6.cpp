@@ -23,6 +23,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -30,6 +31,7 @@
 
 #include "cloudini_lib/cloudini.hpp"
 #include "codec_common.hpp"
+#include "v5_codec.hpp"
 
 using namespace Cloudini;
 
@@ -919,6 +921,163 @@ TEST(V6, SteadyStateEncodeMatchesFirstEncode) {
   }
 }
 
+// The common divisor of a FLOAT32 field is searched 4 values at a time: the same resolution as value by value,
+// which is how the same numbers are handled in a FLOAT64 field.
+TEST(V6, RefinedResolutionOfFloat32MatchesFloat64) {
+  struct Point {
+    double d;
+    float f;
+    float pad;
+  };
+  std::mt19937 rng(22);
+  size_t refined_count = 0;
+  for (int trial = 0; trial < 2000; ++trial) {
+    std::vector<Point> points(1 + rng() % 70);
+    const uint32_t steps[] = {1, 2, 6, 10, 250};
+    const uint32_t step = steps[rng() % 5];
+    for (auto& p : points) {
+      p.f = float(int(rng() % 2001) - 1000) * float(step) * 0.001f;
+    }
+    // sometimes one odd value anywhere: another divisor, a NaN, a zero, a huge value, an infinity
+    const float odd[] = {0.004f, std::nanf(""), 0.0f, -1.0e20f, 9.1e12f, std::numeric_limits<float>::infinity()};
+    if (rng() % 2) {
+      points[rng() % points.size()].f = odd[rng() % 6];
+    }
+    for (auto& p : points) {
+      p.d = double(p.f);
+    }
+    EncodingInfo info;
+    info.fields = {{"d", offsetof(Point, d), FieldType::FLOAT64, 0.001f},
+                   {"f", offsetof(Point, f), FieldType::FLOAT32, 0.001f}};
+    info.width = uint32_t(points.size());
+    info.height = 1;
+    info.point_step = sizeof(Point);
+    RefineResolutionsToData(
+        info, ConstBufferView(reinterpret_cast<const uint8_t*>(points.data()), points.size() * sizeof(Point)));
+    ASSERT_EQ(*info.fields[1].resolution, *info.fields[0].resolution) << "trial " << trial;
+    refined_count += *info.fields[1].resolution != 0.001f;
+  }
+  EXPECT_GT(refined_count, 500u);
+}
+
+// V6 codes the integer fields in blocks, V5 value by value: the same bytes. Not a round trip, which a difference
+// that wraps around the same way in both directions would pass.
+TEST(V6, IntegerSectionsMatchV5ByteForByte) {
+#pragma pack(push, 1)
+  struct Point {
+    uint32_t u32_sign;    // around 2^31
+    uint32_t u32_wrap;    // 4294967290 -> 5 and back
+    int32_t i32_extreme;  // minimum <-> maximum
+    int32_t i32_large;    // steps of 2^26 and one less or more, both ways
+    uint16_t u16;
+    int16_t i16;
+    int64_t i64;
+    uint64_t u64;
+    uint32_t rle32;
+    uint16_t rle16;
+    uint32_t ramp32;
+    uint16_t ramp16;
+    uint32_t palette32;
+    int16_t palette16;
+  };
+#pragma pack(pop)
+  const std::vector<PointField> fields = {
+      {"u32_sign", offsetof(Point, u32_sign), FieldType::UINT32, std::nullopt},
+      {"u32_wrap", offsetof(Point, u32_wrap), FieldType::UINT32, std::nullopt},
+      {"i32_extreme", offsetof(Point, i32_extreme), FieldType::INT32, std::nullopt},
+      {"i32_large", offsetof(Point, i32_large), FieldType::INT32, std::nullopt},
+      {"u16", offsetof(Point, u16), FieldType::UINT16, std::nullopt},
+      {"i16", offsetof(Point, i16), FieldType::INT16, std::nullopt},
+      {"i64", offsetof(Point, i64), FieldType::INT64, std::nullopt},
+      {"u64", offsetof(Point, u64), FieldType::UINT64, std::nullopt},
+      {"rle32", offsetof(Point, rle32), FieldType::UINT32, std::nullopt},
+      {"rle16", offsetof(Point, rle16), FieldType::UINT16, std::nullopt},
+      {"ramp32", offsetof(Point, ramp32), FieldType::UINT32, std::nullopt},
+      {"ramp16", offsetof(Point, ramp16), FieldType::UINT16, std::nullopt},
+      {"palette32", offsetof(Point, palette32), FieldType::UINT32, std::nullopt},
+      {"palette16", offsetof(Point, palette16), FieldType::INT16, std::nullopt}};
+  // the modes this data is made for (AdaptiveIntMode)
+  const std::vector<uint8_t> expected_modes = {0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 3, 3, 1, 1};
+
+  std::mt19937 rng(31);
+  auto noise = [&](int range) { return int32_t(rng() % (2 * range + 1)) - range; };
+  constexpr size_t kChunk = 32768;
+  // more than the 4096 points the modes are chosen on; the last block of 512 with 1, 2, 3 and 0 values over a
+  // multiple of 4
+  for (size_t n : {size_t(4097), size_t(4096 + 512 + 2), size_t(4096 + 1023), 2 * kChunk + 4608}) {
+    SCOPED_TRACE("points " + std::to_string(n));
+    std::vector<Point> points(n);
+    const int32_t steps[] = {(1 << 26) - 1, 1 << 26, (1 << 26) + 1};
+    const uint32_t palette[7] = {5, 4294967290u, 70000, 12, 900, 1u << 31, 33};
+    int64_t large = 0;
+    uint32_t rle = 0, ramp = 0, ramp_step = 1;
+    for (size_t i = 0; i < n; ++i) {
+      Point& p = points[i];
+      const bool rare = rng() % 11 == 0;
+      p.u32_sign = (1u << 31) + uint32_t(noise(5000));
+      p.u32_wrap = rare ? (rng() % 2 ? 4294967290u : 5u) : (i / 40 % 2 ? 4294900000u : 60000u) + uint32_t(noise(5000));
+      p.i32_extreme = rare ? (rng() % 2 ? std::numeric_limits<int32_t>::min() : std::numeric_limits<int32_t>::max())
+                           : noise(5000);
+      if (rng() % 5 == 0) {
+        const int64_t step = steps[rng() % 3];
+        large += large > 0 ? -step : step;
+      } else {
+        large += noise(3000);
+      }
+      p.i32_large = int32_t(large);
+      p.u16 = rare ? uint16_t(rng() % 2 ? 0 : 65535) : uint16_t(rng() % 3000);
+      p.i16 = rare ? int16_t(rng() % 2 ? -32768 : 32767) : int16_t(noise(1500));
+      p.i64 = rare ? int64_t(rng()) << 30 : noise(5000);
+      p.u64 = rare ? ~uint64_t{0} - rng() % 9 : uint64_t(rng() % 9000);
+      if (i % 700 == 0) {  // runs across the blocks of 512 points
+        rle = rng();
+        ramp = rng();
+        ramp_step = 1 + rng() % 1000;
+      }
+      p.rle32 = rle;
+      p.rle16 = uint16_t(rle);
+      p.ramp32 = ramp += ramp_step;  // also over 2^32
+      p.ramp16 = uint16_t(i * 3);    // wraps around
+      p.palette32 = palette[rng() % 7];
+      p.palette16 = int16_t(palette[rng() % 7]);
+    }
+
+    const auto v5 = encode(
+        makeInfo(fields, uint32_t(n), 1, sizeof(Point), 5, CompressionOption::NONE), points.data(), n * sizeof(Point));
+    ConstBufferView v5_chunks(v5.data(), v5.size());
+    DecodeHeader(v5_chunks);
+
+    std::vector<size_t> indexes(fields.size());
+    std::iota(indexes.begin(), indexes.end(), size_t{0});
+    const auto info = makeInfo(fields, uint32_t(n), 1, sizeof(Point), 6, CompressionOption::NONE);
+    detail::AdaptiveIntSectionsEncoder encoder(info, indexes, kChunk);
+    for (size_t first = 0; first < n; first += kChunk) {
+      const size_t count = std::min(kChunk, n - first);
+      std::vector<uint8_t> bytes(detail::V5StageBufferSize(info, kChunk));
+      BufferView out(bytes.data(), bytes.size());
+      std::vector<size_t> starts;
+      encoder.encodeChunk(
+          reinterpret_cast<const uint8_t*>(points.data() + first), sizeof(Point), count, CompressionOption::NONE, out,
+          [&] { starts.push_back(bytes.size() - out.size()); });
+      bytes.resize(bytes.size() - out.size());
+
+      uint32_t v5_size = 0;
+      Cloudini::decode(v5_chunks, v5_size);
+      ASSERT_EQ(starts.size(), fields.size());
+      for (size_t k = 0; k < starts.size(); ++k) {
+        EXPECT_EQ(bytes[starts[k]], expected_modes[k]) << fields[k].name;
+        const size_t end = k + 1 < starts.size() ? starts[k + 1] : bytes.size();
+        ASSERT_LE(end, v5_size) << fields[k].name;
+        ASSERT_EQ(std::memcmp(bytes.data() + starts[k], v5_chunks.data() + starts[k], end - starts[k]), 0)
+            << fields[k].name << " from point " << first;
+      }
+      ASSERT_EQ(bytes.size(), v5_size);
+      v5_chunks.trim_front(v5_size);
+    }
+    EXPECT_TRUE(v5_chunks.empty());
+  }
+}
+
 // Corrupted payloads (byte flips, bursts of 0xFF / 0x80, long varints, truncation) of real V4, V5 and V6
 // messages: the decoder either throws or decodes, and never reads or writes out of bounds nor hits
 // undefined behaviour (run under ASan/UBSan). With and without the SIMD block decoders, the outcome is the
@@ -930,7 +1089,10 @@ TEST(V6, MutatedPayloadsNeverCrash) {
     iterations = std::strtoul(env, nullptr, 10);
   }
   std::mt19937 rng(10);
-  const auto fields = ousterFields(0.001f);
+  // an OusterPoint and a FLOAT64 without resolution (Gorilla)
+  constexpr uint32_t kStep = sizeof(OusterPoint) + sizeof(double);
+  auto fields = ousterFields(0.001f);
+  fields.push_back({"stamp", sizeof(OusterPoint), FieldType::FLOAT64, std::nullopt});
   auto organized = organizedScan(256, 16, rng);
   auto firing = firingOrderScan(300, 16, rng);
   for (size_t i = 0; i < firing.size(); i += 9) {
@@ -949,14 +1111,20 @@ TEST(V6, MutatedPayloadsNeverCrash) {
       {&organized, 256, 16}, {&firing, uint32_t(firing.size()), 1}, {&huge, uint32_t(huge.size()), 1}};
   size_t decoded_ok = 0, rejected = 0;
   for (const auto& c : cases) {
+    std::vector<uint8_t> cloud(c.points->size() * kStep);
+    for (size_t i = 0; i < c.points->size(); ++i) {
+      const double stamp = 1703600000.0 + 1e-6 * double(i / 3) + (i % 50 == 0 ? 0.25 : 0.0);
+      std::memcpy(cloud.data() + i * kStep, &(*c.points)[i], sizeof(OusterPoint));
+      std::memcpy(cloud.data() + i * kStep + sizeof(OusterPoint), &stamp, sizeof(stamp));
+    }
     for (uint8_t version : {uint8_t(4), uint8_t(5), uint8_t(6)}) {
       for (auto compression : {CompressionOption::NONE, CompressionOption::LZ4, CompressionOption::ZSTD}) {
-        const auto info = makeInfo(fields, c.width, c.height, sizeof(OusterPoint), version, compression);
-        const auto original = encode(info, c.points->data(), c.points->size() * sizeof(OusterPoint));
+        const auto info = makeInfo(fields, c.width, c.height, kStep, version, compression);
+        const auto original = encode(info, cloud.data(), cloud.size());
         ConstBufferView header_view(original.data(), original.size());
         const EncodingInfo header = DecodeHeader(header_view);
         const size_t body = original.size() - header_view.size();
-        std::vector<uint8_t> out(c.points->size() * sizeof(OusterPoint));
+        std::vector<uint8_t> out(cloud.size());
         std::vector<uint8_t> out_per_value(out.size());
         for (size_t it = 0; it < iterations; ++it) {
           auto msg = original;
@@ -1150,4 +1318,72 @@ TEST(V6, IntegerDeltasWrapAround) {
       }
     }
   }
+}
+
+// The encoded and decoded bytes do not depend on the platform: hashes from the x86-64 build. The values are
+// built without libm; they include rounding ties, infinities, NaN and values out of the int32 and int64 ranges.
+TEST(V6, SameBytesOnEveryPlatform) {
+  struct Point {
+    float x, y, z, intensity;
+    double range;
+    uint32_t t;
+    float gain;
+  };
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  auto make_cloud = [&](bool special) {
+    std::mt19937 rng(7);
+    auto value = [&](uint32_t steps, float unit) { return (float(rng() % steps) - float(steps / 2)) * unit; };
+    std::vector<Point> points(5000);
+    for (size_t i = 0; i < points.size(); ++i) {
+      auto& p = points[i];
+      p = {float(i % 640) * 0.0117f + value(64, 0x1p-11f), value(4096, 0x1p-6f), value(1 << 20, 0x1p-10f),
+           float(rng() % 255), double(value(1 << 22, 0x1p-9f)) * 1.1, uint32_t(i * 55), value(1000, 0.0137f)};
+      if (special && i % 97 == 0) {
+        const float specials[] = {kInf, -kInf, kNaN, 3e6f, -3e15f, 1e30f, -0.0f, 0x1p-12f};
+        const float s = specials[rng() % 8];
+        (i % 2 ? p.x : p.gain) = s;
+        p.intensity = s;
+        p.range = double(s);
+      }
+    }
+    return points;
+  };
+  uint64_t hash = 14695981039346656037ull;  // FNV-1a
+  auto add = [&hash](const std::vector<uint8_t>& bytes) {
+    for (const uint8_t byte : bytes) {
+      hash = (hash ^ byte) * 1099511628211ull;
+    }
+  };
+  std::vector<uint64_t> hashes;
+  for (const uint8_t version : {uint8_t(4), uint8_t(5), uint8_t(6)}) {
+    for (const bool special : {false, true}) {
+      hash = 14695981039346656037ull;
+      const auto points = make_cloud(special);
+      const size_t size = points.size() * sizeof(Point);
+      for (const float resolution : {0.001f, 0x1p-9f}) {  // a power of 2 has many ties
+        const std::vector<PointField> fields = {
+            {"x", offsetof(Point, x), FieldType::FLOAT32, resolution},
+            {"y", offsetof(Point, y), FieldType::FLOAT32, resolution},
+            {"z", offsetof(Point, z), FieldType::FLOAT32, resolution},
+            {"intensity", offsetof(Point, intensity), FieldType::FLOAT32, resolution},
+            {"range", offsetof(Point, range), FieldType::FLOAT64, resolution},
+            {"t", offsetof(Point, t), FieldType::UINT32, std::nullopt},
+            {"gain", offsetof(Point, gain), FieldType::FLOAT32, resolution}};
+        for (const bool refine : {false, true}) {
+          auto info = makeInfo(fields, uint32_t(points.size()), 1, sizeof(Point), version, CompressionOption::NONE);
+          if (refine) {
+            RefineResolutionsToData(info, ConstBufferView(reinterpret_cast<const uint8_t*>(points.data()), size));
+          }
+          const auto encoded = encode(info, points.data(), size);
+          add(encoded);
+          add(decode(encoded));
+        }
+      }
+      hashes.push_back(hash);
+    }
+  }
+  const std::vector<uint64_t> expected = {10291309145279895670ull, 15801542487809498073ull, 3743626780513127252ull,
+                                          3649789223992122926ull,  747898691760763723ull,   5770573253923214830ull};
+  EXPECT_EQ(hashes, expected);
 }

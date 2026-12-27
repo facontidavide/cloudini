@@ -18,20 +18,99 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <utility>
 
-#include "cloudini_lib/intrinsics.hpp"
 #include "codec_common.hpp"
+#include "simd.hpp"
 
 namespace Cloudini::detail {
 
-#if defined(__SSE4_1__)
-#define CLOUDINI_HAS_VARINT_BLOCKS 1
+#if defined(CLOUDINI_SSE41)
+//------------------------------------------------------------------------------------------
+// Block encoding: 4 varints with one byte shuffle.
+
+// Byte shuffle that packs 4 varints of 0 to 4 bytes (lane k at bytes 4k to 4k + 3) to the front, by
+// l0 + 5 l1 + 25 l2 + 125 l3, and the packed length.
+struct VarintPack {
+  alignas(16) uint8_t shuffle[16];
+  uint8_t total;
+};
+inline constexpr std::array<VarintPack, 625> kVarintPacks = [] {
+  std::array<VarintPack, 625> table{};
+  for (int index = 0; index < 625; ++index) {
+    for (uint8_t& byte : table[index].shuffle) {
+      byte = 0x80;  // a zero byte in the output
+    }
+    int rest = index, pos = 0;
+    for (int lane = 0; lane < 4; ++lane) {
+      const int len = rest % 5;
+      rest /= 5;
+      for (int b = 0; b < len; ++b) {
+        table[index].shuffle[pos++] = static_cast<uint8_t>(lane * 4 + b);
+      }
+    }
+    table[index].total = static_cast<uint8_t>(pos);
+  }
+  return table;
+}();
+
+// The entries of kVarintPacks for 4 varints of 1 to 3 bytes, by the lanes longer than 1 byte (bits 0 to 3) and
+// than 2 bytes (bits 4 to 7).
+inline constexpr std::array<VarintPack, 256> kShortVarintPacks = [] {
+  std::array<VarintPack, 256> table{};
+  for (unsigned mask = 0; mask < 256; ++mask) {
+    unsigned index = 0;
+    for (unsigned lane = 0, weight = 1; lane < 4; ++lane, weight *= 5) {
+      index += weight * (1 + ((mask >> lane) & 1u) + ((mask >> (lane + 4)) & 1u));
+    }
+    table[mask] = kVarintPacks[index];
+  }
+  return table;
+}();
+
+// Writes the varints of 4 residuals (encodeVarint64 of r: zigzag + 1), or a NaN marker byte 0 where `marker`
+// is set, or nothing where `skip` is set. Needs 16 writable bytes at `out`.
+CLOUDINI_FORCE_INLINE uint8_t* writeVarints4(__m128i residual, __m128i marker, __m128i skip, uint8_t* out) {
+  const __m128i zigzag = _mm_xor_si128(_mm_slli_epi32(residual, 1), _mm_srai_epi32(residual, 31));
+  const __m128i code = _mm_andnot_si128(marker, _mm_add_epi32(zigzag, _mm_set1_epi32(1)));
+  const __m128i ge2 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x7F));
+  const __m128i ge3 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x3FFF));
+  const __m128i ge4 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x1FFFFF));
+  // the first 3 groups of 7 bits into bytes, with the continuation bits of the first 2
+  const __m128i groups = _mm_or_si128(
+      _mm_and_si128(code, _mm_set1_epi32(0x7F)), _mm_or_si128(
+                                                     _mm_and_si128(_mm_slli_epi32(code, 1), _mm_set1_epi32(0x7F00)),
+                                                     _mm_and_si128(_mm_slli_epi32(code, 2), _mm_set1_epi32(0x7F0000))));
+  const __m128i more =
+      _mm_or_si128(_mm_and_si128(ge2, _mm_set1_epi32(0x80)), _mm_and_si128(ge3, _mm_set1_epi32(0x8000)));
+  const __m128i bytes = _mm_or_si128(groups, more);
+  if (_mm_movemask_epi8(_mm_or_si128(ge4, skip)) == 0) {  // the common case: 1 to 3 bytes each
+    const int longer = _mm_movemask_ps(_mm_castsi128_ps(ge2)) | (_mm_movemask_ps(_mm_castsi128_ps(ge3)) << 4);
+    const VarintPack& pack = kShortVarintPacks[static_cast<size_t>(longer)];
+    _mm_storeu_si128(
+        reinterpret_cast<__m128i*>(out),
+        _mm_shuffle_epi8(bytes, _mm_load_si128(reinterpret_cast<const __m128i*>(pack.shuffle))));
+    return out + pack.total;
+  }
+  // the 4th group, and the continuation bit of the 3rd
+  const __m128i fourth = _mm_or_si128(
+      _mm_and_si128(_mm_slli_epi32(code, 3), _mm_set1_epi32(0x7F000000)), _mm_and_si128(ge4, _mm_set1_epi32(0x800000)));
+  // length 1 to 4 (compare masks are -1), 0 where skipped
+  __m128i len = _mm_sub_epi32(_mm_sub_epi32(_mm_sub_epi32(_mm_set1_epi32(1), ge2), ge3), ge4);
+  len = _mm_andnot_si128(skip, len);
+  const __m128i weighted = _mm_mullo_epi32(len, _mm_setr_epi32(1, 5, 25, 125));
+  const __m128i sum2 = _mm_add_epi32(weighted, _mm_shuffle_epi32(weighted, _MM_SHUFFLE(1, 0, 3, 2)));
+  const int index = _mm_cvtsi128_si32(_mm_add_epi32(sum2, _mm_shuffle_epi32(sum2, _MM_SHUFFLE(2, 3, 0, 1))));
+  const VarintPack& pack = kVarintPacks[static_cast<size_t>(index)];
+  const __m128i packed =
+      _mm_shuffle_epi8(_mm_or_si128(bytes, fourth), _mm_load_si128(reinterpret_cast<const __m128i*>(pack.shuffle)));
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(out), packed);
+  return out + pack.total;
+}
 
 //------------------------------------------------------------------------------------------
 // Block decoding of a stream of varints (encodeVarint64: zig-zag + 1, 7 bits per byte): up to 4 values per
@@ -192,115 +271,33 @@ bool readVarintStreams(
   return true;
 }
 
-constexpr size_t kVarintChains = 4;
-
-// Where the varints number index[0] <= index[1] <= ... of a stream start: after as many bytes below 0x80.
-// False when the stream has fewer varints before `end`.
-template <size_t N>
-bool findVarintStarts(
-    const uint8_t* begin, const uint8_t* end, const std::array<size_t, N>& index,
-    std::array<const uint8_t*, N>& start) {
-  static constexpr std::array<uint8_t, 256> kBits = [] {
-    std::array<uint8_t, 256> table{};
-    for (unsigned value = 0; value < 256; ++value) {
-      for (unsigned bit = 0; bit < 8; ++bit) {
-        table[value] = static_cast<uint8_t>(table[value] + ((value >> bit) & 1u));
-      }
-    }
-    return table;
-  }();
-  size_t found = 0;
-  while (found < N && index[found] == 0) {
-    start[found++] = begin;
-  }
-  size_t varints = 0;  // that end before ptr
-  const uint8_t* ptr = begin;
-  for (; found < N && end - ptr >= 16; ptr += 16) {
-    const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
-    unsigned ends = ~static_cast<unsigned>(_mm_movemask_epi8(bytes)) & 0xFFFFu;  // the bytes below 0x80
-    const size_t block = size_t{kBits[ends & 0xFFu]} + kBits[ends >> 8];
-    while (found < N && index[found] <= varints + block) {  // starts within these 16 bytes, or right after
-      unsigned rest = ends;
-      for (size_t skip = index[found] - varints; skip > 1; --skip) {
-        rest &= rest - 1;
-      }
-      start[found++] = ptr + std::countr_zero(rest) + 1;
-    }
-    varints += block;
-  }
-  for (; found < N && ptr < end; ++ptr) {
-    varints += *ptr < 0x80u;
-    while (found < N && index[found] == varints) {
-      start[found++] = ptr + 1;
-    }
-  }
-  return found == N;
-}
+// Decodes the start of a stream while most of its varints have one byte, as in the slowly changing fields: 16 of
+// them per step, without a chain. Groups of 16 bytes with a longer varint go through unpackVarints(); it stops
+// when more than a quarter of the groups do, and near the end. Advances `ptr`, `out` and `count` (the values
+// left). False for a malformed stream or a varint longer than 4 bytes.
+bool readSingleByteVarints(const uint8_t*& ptr, const uint8_t* readable_end, size_t& count, int32_t*& out);
 
 // The `count` varints of the stream at `begin`, which ends somewhere before `readable_end`, into `out` (room
 // for count + 3 values). On success `stream_end` is the end of the stream.
-inline bool readVarintStream(
-    const uint8_t* begin, const uint8_t* readable_end, size_t count, int32_t* out, const uint8_t*& stream_end) {
-  constexpr size_t N = kVarintChains;
-  if (count < 16 * N) {  // not worth the scan
-    std::array<const uint8_t*, 1> one = {begin};
-    if (!readVarintStreams<1>(one, {readable_end}, readable_end, {count}, {out})) {
-      return false;
-    }
-    stream_end = one[0];
-    return true;
-  }
-  // N parts of count / N varints, the last one with the rest. Its end is where its varints end: only the
-  // N - 1 boundaries between the parts are searched.
-  const size_t part = count / N;
-  std::array<size_t, N - 1> index;
-  std::array<const uint8_t*, N - 1> boundary;
-  for (size_t k = 0; k + 1 < N; ++k) {
-    index[k] = (k + 1) * part;
-  }
-  if (!findVarintStarts<N - 1>(begin, readable_end, index, boundary)) {
-    return false;
-  }
-  std::array<const uint8_t*, N> ptr;
-  std::array<const uint8_t*, N> end;
-  std::array<size_t, N> counts;
-  std::array<int32_t*, N> columns;
-  for (size_t k = 0; k < N; ++k) {
-    ptr[k] = k == 0 ? begin : boundary[k - 1];
-    end[k] = k + 1 < N ? boundary[k] : readable_end;
-    counts[k] = k + 1 < N ? part : count - (N - 1) * part;
-    columns[k] = out + k * part;
-  }
-  // A part only writes the 4 lanes of a step inside its own values, so the parts do not overwrite each other.
-  if (!readVarintStreams<N>(ptr, end, readable_end, counts, columns)) {
-    return false;
-  }
-  for (size_t k = 0; k + 1 < N; ++k) {
-    if (ptr[k] != end[k]) {
-      return false;
-    }
-  }
-  stream_end = ptr[N - 1];
-  return true;
-}
+bool readVarintStream(
+    const uint8_t* begin, const uint8_t* readable_end, size_t count, int32_t* out, const uint8_t*& stream_end);
 
-// The int32 column of this thread that the block decoders unpack a section into, one for all of them (a
-// section is decoded before the next one is read).
+// The int32 column of this thread that the block decoders unpack a section into, one for all of them: its
+// contents last until the next call. DecodeAdaptiveIntSections divides it among up to 8 sections.
 inline int32_t* threadVarintColumn(size_t count) {
   thread_local ScratchArray<int32_t> column;
   return column.ensure(count);
 }
 
-// The `count` varints of the stream at the start of `input`, which may go on after the stream, into the column
-// of this thread, followed by 4 zeros (the last group of 4 values may be partial). Null when the stream must be
-// decoded value by value; otherwise `stream_end` is its end.
-inline int32_t* readVarintColumn(ConstBufferView input, size_t count, const uint8_t*& stream_end) {
-  int32_t* const column = threadVarintColumn(count + 4);
+// The `count` varints of the stream at the start of `input`, which may go on after the stream, into `column`,
+// followed by 4 zeros (the last group of 4 values may be partial). False when the stream must be decoded value
+// by value; otherwise `stream_end` is its end.
+inline bool readVarintColumn(ConstBufferView input, size_t count, int32_t* column, const uint8_t*& stream_end) {
   if (!readVarintStream(input.data(), input.data() + input.size(), count, column, stream_end)) {
-    return nullptr;
+    return false;
   }
   std::memset(column + count, 0, 4 * sizeof(int32_t));
-  return column;
+  return true;
 }
 
 // Running sums of the 4 values of `x`, added to lane 3 of `carry`, which then holds the last sum in every
@@ -338,6 +335,6 @@ CLOUDINI_FORCE_INLINE void storeLanes(uint8_t* point, size_t step, __m128i v, si
   }
 }
 
-#endif  // __SSE4_1__
+#endif  // CLOUDINI_SSE41
 
 }  // namespace Cloudini::detail

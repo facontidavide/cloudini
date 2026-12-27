@@ -33,6 +33,7 @@
 #include "cloudini_lib/encoding_utils.hpp"
 #include "cloudini_lib/field_encoder.hpp"
 #include "codec_common.hpp"
+#include "simd.hpp"
 #include "v5_codec.hpp"
 #include "varint_block.hpp"
 
@@ -69,8 +70,6 @@ constexpr size_t kV6GeometryFields = 3;
 constexpr size_t kV6MaxLag = 2100;
 // The predictor of a chunk is chosen on its first kV6ProbePoints points.
 constexpr size_t kV6ProbePoints = 4096;
-// The lag is detected on the first points of the first chunk.
-constexpr size_t kV6LagDetectPoints = 8192;
 // Quantized values beyond this magnitude make the chunk store its geometry raw.
 constexpr double kV6MaxQuantized = 1125899906842624.0;  // 2^50
 // Values that quantize within this magnitude are quantized in float precision, as the V4 FloatN
@@ -287,7 +286,17 @@ struct V6PointQuantized {
   int zero;
 };
 
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
+// The int32 of 4 values that are already integers, below 2^31 in magnitude.
+CLOUDINI_FORCE_INLINE __m128i roundedToInt32x4(__m128 v) {
+#if defined(__aarch64__)
+  // sse2neon's _mm_cvtps_epi32 calls fegetround() and patches out-of-range lanes: neither is needed here
+  return vreinterpretq_s64_s32(vcvtnq_s32_f32(v));
+#else
+  return _mm_cvtps_epi32(v);
+#endif
+}
+
 // x, y, z of a point in lanes 0-2, 0 in lane 3.
 CLOUDINI_FORCE_INLINE __m128 loadV6Xyz(const V6Geometry& geometry, const uint8_t* point) {
   if (geometry.contiguous) {
@@ -302,7 +311,7 @@ CLOUDINI_FORCE_INLINE __m128 loadV6Xyz(const V6Geometry& geometry, const uint8_t
 
 // false when a value is infinite or quantizes beyond kV6FloatQuantized.
 CLOUDINI_FORCE_INLINE bool quantizeV6Point(const V6Geometry& geometry, const uint8_t* point, V6PointQuantized& out) {
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
   const __m128 v = loadV6Xyz(geometry, point);
   const __m128 inv =
       _mm_setr_ps(geometry.inv_resolution_f[0], geometry.inv_resolution_f[1], geometry.inv_resolution_f[2], 0.0f);
@@ -316,7 +325,7 @@ CLOUDINI_FORCE_INLINE bool quantizeV6Point(const V6Geometry& geometry, const uin
   }
   out.nan = _mm_movemask_ps(is_nan) & 7;
   out.zero = _mm_movemask_ps(_mm_cmpeq_ps(v, _mm_setzero_ps())) & 7;
-  _mm_store_si128(reinterpret_cast<__m128i*>(out.q), _mm_cvtps_epi32(_mm_andnot_ps(is_nan, scaled)));
+  _mm_store_si128(reinterpret_cast<__m128i*>(out.q), roundedToInt32x4(_mm_andnot_ps(is_nan, scaled)));
   return true;
 #else
   out.nan = 0;
@@ -344,7 +353,7 @@ V6MaskKind scanV6MaskKind(const V6Geometry& geometry, const uint8_t* points, siz
   size_t nan_points = 0, zero_points = 0;
   for (size_t i = 0; i < n; ++i) {
     const uint8_t* point = points + i * point_step;
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
     const __m128 v = loadV6Xyz(geometry, point);
     nan_points += (_mm_movemask_ps(_mm_cmpunord_ps(v, v)) & 7) == 7;
     zero_points += (_mm_movemask_ps(_mm_cmpeq_ps(v, _mm_setzero_ps())) & 7) == 7;
@@ -494,7 +503,7 @@ size_t encodeV6Axis(
   return static_cast<size_t>(cursor - out);
 }
 
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
 //------------------------------------------------------------------------------------------
 // Block coder: the streams of encodeV6GeometryFused in phases over the whole chunk, with 4 values per step.
 //
@@ -506,62 +515,6 @@ size_t encodeV6Axis(
 // The residuals stay below 2^25 (predictions are combinations of at most three values below 2^22), so every
 // varint has at most 4 bytes. Points with some but not all axes NaN make the history depend on the
 // prediction: such chunks use the per-point coder.
-
-// Byte shuffle that packs 4 varints of 0 to 4 bytes (lane k at bytes 4k to 4k + 3) to the front, by
-// l0 + 5 l1 + 25 l2 + 125 l3, and the packed length.
-struct V6VarintPack {
-  alignas(16) uint8_t shuffle[16];
-  uint8_t total;
-};
-constexpr std::array<V6VarintPack, 625> kV6VarintPacks = [] {
-  std::array<V6VarintPack, 625> table{};
-  for (int index = 0; index < 625; ++index) {
-    for (uint8_t& byte : table[index].shuffle) {
-      byte = 0x80;  // a zero byte in the output
-    }
-    int rest = index, pos = 0;
-    for (int lane = 0; lane < 4; ++lane) {
-      const int len = rest % 5;
-      rest /= 5;
-      for (int b = 0; b < len; ++b) {
-        table[index].shuffle[pos++] = static_cast<uint8_t>(lane * 4 + b);
-      }
-    }
-    table[index].total = static_cast<uint8_t>(pos);
-  }
-  return table;
-}();
-
-// Writes the varints of 4 residuals (encodeVarint64 of r: zigzag + 1), or a NaN marker byte 0 where `marker`
-// is set, or nothing where `skip` is set. Needs 16 writable bytes at `out`.
-CLOUDINI_FORCE_INLINE uint8_t* writeV6Varints4(__m128i residual, __m128i marker, __m128i skip, uint8_t* out) {
-  const __m128i zigzag = _mm_xor_si128(_mm_slli_epi32(residual, 1), _mm_srai_epi32(residual, 31));
-  const __m128i code = _mm_andnot_si128(marker, _mm_add_epi32(zigzag, _mm_set1_epi32(1)));
-  // 7-bit groups into bytes
-  const __m128i bytes = _mm_or_si128(
-      _mm_or_si128(
-          _mm_and_si128(code, _mm_set1_epi32(0x7F)), _mm_and_si128(_mm_slli_epi32(code, 1), _mm_set1_epi32(0x7F00))),
-      _mm_or_si128(
-          _mm_and_si128(_mm_slli_epi32(code, 2), _mm_set1_epi32(0x7F0000)),
-          _mm_and_si128(_mm_slli_epi32(code, 3), _mm_set1_epi32(0x7F000000))));
-  const __m128i ge2 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x7F));
-  const __m128i ge3 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x3FFF));
-  const __m128i ge4 = _mm_cmpgt_epi32(code, _mm_set1_epi32(0x1FFFFF));
-  const __m128i continuation = _mm_or_si128(
-      _mm_and_si128(ge2, _mm_set1_epi32(0x80)),
-      _mm_or_si128(_mm_and_si128(ge3, _mm_set1_epi32(0x8000)), _mm_and_si128(ge4, _mm_set1_epi32(0x800000))));
-  // length 1 to 4 (compare masks are -1), 0 where skipped
-  __m128i len = _mm_sub_epi32(_mm_sub_epi32(_mm_sub_epi32(_mm_set1_epi32(1), ge2), ge3), ge4);
-  len = _mm_andnot_si128(skip, len);
-  const __m128i weighted = _mm_mullo_epi32(len, _mm_setr_epi32(1, 5, 25, 125));
-  const __m128i sum2 = _mm_add_epi32(weighted, _mm_shuffle_epi32(weighted, _MM_SHUFFLE(1, 0, 3, 2)));
-  const int index = _mm_cvtsi128_si32(_mm_add_epi32(sum2, _mm_shuffle_epi32(sum2, _MM_SHUFFLE(2, 3, 0, 1))));
-  const V6VarintPack& pack = kV6VarintPacks[static_cast<size_t>(index)];
-  const __m128i packed = _mm_shuffle_epi8(
-      _mm_or_si128(bytes, continuation), _mm_load_si128(reinterpret_cast<const __m128i*>(pack.shuffle)));
-  _mm_storeu_si128(reinterpret_cast<__m128i*>(out), packed);
-  return out + pack.total;
-}
 
 // Prediction of 4 values from the filled column `h` at i to i + 3 (interior points only).
 template <V6Predictor P>
@@ -621,7 +574,7 @@ uint8_t* encodeV6ColumnBlocks(const int32_t* h, const uint8_t* valid, size_t n, 
       }
       skip = _mm_cmpeq_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(v4)), none);
     }
-    out = writeV6Varints4(residual, none, skip, out);
+    out = writeVarints4(residual, none, skip, out);
   }
   for (; i < n; ++i) {
     code_one(i);
@@ -640,7 +593,7 @@ CLOUDINI_FORCE_INLINE bool quantizeV6x4(__m128 v, __m128 inv_resolution, __m128i
   if (_mm_movemask_ps(_mm_andnot_ps(is_nan, _mm_cmpnlt_ps(magnitude, _mm_set1_ps(kV6FloatQuantized)))) != 0) {
     return false;
   }
-  q = _mm_cvtps_epi32(_mm_andnot_ps(is_nan, scaled));
+  q = roundedToInt32x4(_mm_andnot_ps(is_nan, scaled));
   return true;
 }
 
@@ -803,7 +756,7 @@ template <V6Predictor P, V6MaskKind M>
 bool encodeV6GeometryFused(
     const V6Geometry& geometry, const uint8_t* points, size_t point_step, size_t n, size_t lag, V6Streams& streams,
     uint8_t* valid_bits) {
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
   switch (encodeV6GeometryBlocks<P, M>(geometry, points, point_step, n, lag, streams, valid_bits)) {
     case V6BlockResult::Coded:
       return true;
@@ -885,6 +838,7 @@ void buildV6Streams(const V6ChunkGeometry& chunk, size_t count, V6Predictor pred
 
 // Lag between a point and "the same laser one firing earlier": the lag with the smallest mean distance
 // between points i and i - lag, on a sample of the first points of the chunk.
+// The sample of --viz (dropPaysOnSample in ros_msg_utils.cpp) relies on the lag being detected on these points.
 size_t detectV6Lag(const V6ChunkGeometry& chunk) {
   const size_t n = std::min<size_t>(chunk.points, kV6LagDetectPoints);
   if (n < 64) {
@@ -1012,7 +966,7 @@ void encodeV6FloatColumn(
   uint8_t* cursor = streams.data[0].data();
   int64_t previous = 0;
   size_t i = 0;
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
   {  // 4 values per step while they stay in float precision; the loop below codes the rest
     const __m128 inv = _mm_set1_ps(inv_resolution_f);
     const __m128i none = _mm_setzero_si128();
@@ -1040,7 +994,7 @@ void encodeV6FloatColumn(
         }
         predicted = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pred));
       }
-      cursor = writeV6Varints4(_mm_sub_epi32(q, predicted), _mm_castps_si128(is_nan), none, cursor);
+      cursor = writeVarints4(_mm_sub_epi32(q, predicted), _mm_castps_si128(is_nan), none, cursor);
     }
     previous = previous4;
   }
@@ -1119,10 +1073,6 @@ struct V6EncoderScratch {
 };
 
 namespace {
-
-// Probe the lag, the predictors, the mask kind and the modes of the integer fields again every
-// kV6ReprobeInterval clouds.
-constexpr uint32_t kV6ReprobeInterval = 16;
 
 // Encodes the chunks of one cloud. The lag, the predictor and mask kind of each chunk, and the modes of the
 // integer fields come from the previous clouds of the stream (V6EncoderState), which may have another size:
@@ -1486,7 +1436,7 @@ void decodeV6Geometry(
   }
 }
 
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+#if defined(CLOUDINI_SSE41)
 //------------------------------------------------------------------------------------------
 // Block decoder: the encoder's block coder in reverse, in phases over the chunk.
 //
@@ -1764,8 +1714,8 @@ bool decodeV6GeometryBlocks(
 bool decodeV6FloatColumnBlocks(
     ConstBufferView& input, uint8_t* points, size_t point_step, uint32_t offset, float resolution, size_t n) {
   const uint8_t* stream_end = nullptr;
-  int32_t* const q = readVarintColumn(input, n, stream_end);
-  if (!q) {
+  int32_t* const q = threadVarintColumn(n + 4);
+  if (!readVarintColumn(input, n, q, stream_end)) {
     return false;
   }
   uint8_t* const out = offset == kDecodeButSkipStore ? nullptr : points + offset;
@@ -1818,7 +1768,7 @@ void decodeV6GeometrySection(
     }
     return;
   }
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+#if defined(CLOUDINI_SSE41)
   const bool decoded =
       g_block_decoders && withV6Predictor(header.predictor, [&](auto predictor_tag) {
         return decodeV6GeometryBlocks<decltype(predictor_tag)::value>(header, geometry, input, points, point_step, n);
@@ -1899,7 +1849,7 @@ void decodeV6RegularFields(
     if (mode == static_cast<uint8_t>(V6GeometryMode::Raw)) {
       readRawFloatColumn(input, points, info.point_step, field.offset, n);
     } else if (mode == static_cast<uint8_t>(V6GeometryMode::Predicted)) {
-#if defined(CLOUDINI_HAS_VARINT_BLOCKS)
+#if defined(CLOUDINI_SSE41)
       if (g_block_decoders &&
           decodeV6FloatColumnBlocks(input, points, info.point_step, field.offset, *field.resolution, n)) {
         continue;

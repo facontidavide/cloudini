@@ -35,6 +35,7 @@ option(CLOUDINI_FORCE_VENDORED_DEPS "Force vendored dependencies" ON)
 option(CLOUDINI_WITH_PCL "Build the tests, tools and benchmarks of the (header-only) PCL conversions when PCL is found" ${CLOUDINI_IS_TOP_LEVEL})
 option(CLOUDINI_INSTALL "Generate install rules" ${CLOUDINI_IS_TOP_LEVEL})
 option(CLOUDINI_WASM_SIMD "WebAssembly: use WASM SIMD (the SSE4.1 code paths, translated by Emscripten)" ON)
+option(CLOUDINI_ARM_SIMD "64-bit ARM: use NEON (the SSE4.1 code paths, translated by sse2neon)" ON)
 
 # Every target, including LZ4 and ZSTD. Engines without WASM SIMD (Safari before 16.4) cannot load the module:
 # build with -DCLOUDINI_WASM_SIMD=OFF for them.
@@ -119,6 +120,7 @@ SET(CLOUDINI_SRC
   src/v4_codec.cpp
   src/v5_codec.cpp
   src/v6_codec.cpp
+  src/varint_block.cpp
 )
 
 if(ament_cmake_FOUND)
@@ -144,6 +146,9 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   # The codec runs much faster with -O3 than with the -O2 of RelWithDebInfo
   # (the default of ROS/colcon builds) or of distribution packages:
   target_compile_options(cloudini_lib PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O3>)
+  # No fused multiply-add, the default of GCC on every target that has it (64-bit ARM, x86 with -march=native):
+  # RefineResolutionsToData would round differently and could choose other resolutions.
+  target_compile_options(cloudini_lib PRIVATE -ffp-contract=off)
 endif()
 
 target_include_directories(cloudini_lib
@@ -183,10 +188,27 @@ target_link_libraries(cloudini_lib
 )
 
 if(NOT EMSCRIPTEN)
+  # What src/simd.hpp needs. Used only by the .cpp files (neither installed nor exported) and by the test of an
+  # internal header (test/CMakeLists.txt).
+  set(CLOUDINI_SIMD_OPTIONS "")
+  set(CLOUDINI_SIMD_DEFINITIONS "")
+  set(CLOUDINI_SIMD_INCLUDE_DIR "")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|i686")
     if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-      target_compile_options(cloudini_lib PRIVATE -msse4.1)
+      set(CLOUDINI_SIMD_OPTIONS -msse4.1)
     endif()
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" AND NOT MSVC AND CLOUDINI_ARM_SIMD)
+    include(cmake/find_or_download_sse2neon.cmake)
+    find_or_download_sse2neon()
+    if(SSE2NEON_INCLUDE_DIR)
+      set(CLOUDINI_SIMD_DEFINITIONS CLOUDINI_USE_SSE2NEON)
+      set(CLOUDINI_SIMD_INCLUDE_DIR "${SSE2NEON_INCLUDE_DIR}")
+    endif()
+  endif()
+  target_compile_options(cloudini_lib PRIVATE ${CLOUDINI_SIMD_OPTIONS})
+  target_compile_definitions(cloudini_lib PRIVATE ${CLOUDINI_SIMD_DEFINITIONS})
+  if(CLOUDINI_SIMD_INCLUDE_DIR)
+    target_include_directories(cloudini_lib SYSTEM PRIVATE "$<BUILD_INTERFACE:${CLOUDINI_SIMD_INCLUDE_DIR}>")
   endif()
 
   find_package(benchmark QUIET)

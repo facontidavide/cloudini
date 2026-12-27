@@ -79,7 +79,7 @@ cmake --build build_release --parallel
 
 ### Debug Build with Sanitizers
 ```bash
-cmake -B build_debug -S cloudini_lib -DCMAKE_BUILD_TYPE=Debug
+cmake -B build_debug -S cloudini_lib -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS='-fsanitize=address,undefined'
 cmake --build build_debug --parallel
 ```
 
@@ -175,8 +175,8 @@ ros2 run cloudini_ros test_direct_publisher --ros-args \
 ./build_release/tools/cloudini_rosbag_converter -c -y -f DATA/my_bag/my_bag_0.mcap
 
 # Convert with --viz: visualization-oriented lossy preprocessing
-# (drop NaN points, voxel-dedupe at xyz resolution, quantize FLOAT64 to 1us).
-# Roughly halves output size on real LIDAR with stage-2 ZSTD.
+# (drop NaN points and voxel-dedupe at xyz resolution, when that makes the output smaller;
+# quantize FLOAT64 to 1us).
 ./build_release/tools/cloudini_rosbag_converter -c -y --viz -f DATA/my_bag/
 
 # Default: V6, resolutions refined to the data of each cloud (integer-valued
@@ -202,6 +202,12 @@ message before encoding:
    order-preserving — first occurrence of each voxel wins.
 3. Quantize FLOAT64 fields without an explicit resolution to 1µs (typically
    per-point timestamps stored as seconds-since-epoch).
+
+1 and 2 are applied together, and only when they make the output smaller: removing points from a complete grid
+(rows of an organized cloud, firings of a fixed number of lasers) breaks the period that V6 predicts from, which
+can cost more than the points (nuScenes: +27%). The decision encodes a sample of the cloud with and without the
+points; the tools take it every 16 clouds per topic (`VizPreprocessingState`). Otherwise the cloud keeps all its
+points (NaN and duplicates included), its width and its height.
 
 The wire format is the selected version (V6 by default), so any Cloudini decoder
 of that version reads it without changes. The flag is for compression workflows where the
@@ -517,8 +523,14 @@ void callback(std::shared_ptr<rclcpp::SerializedMessage> msg) {
 ## Development Notes
 
 - Uses CPM for dependency management - set `CPM_SOURCE_CACHE` environment variable to avoid re-downloading
-- Supports SSE4.1 optimizations on x86_64
-- Address sanitizer enabled automatically in Debug builds on GCC/Clang
+- Supports SSE4.1 optimizations on x86_64; 64-bit ARM runs the code under `CLOUDINI_SSE41` (the V6 codec, the
+  integer sections, the resolution refinement) through the sse2neon translation header
+  (`CLOUDINI_ARM_SIMD=ON`, downloaded at configure time; without network pass `-DSSE2NEON_INCLUDE_DIR=<folder>`).
+  The V4/V5 xyz encoder (`FieldEncoderFloatN_Lossy`) is still scalar there.
+  Write SIMD code under `CLOUDINI_SSE41` from the internal `src/simd.hpp`; the encoded bytes must stay the same on
+  both (`scripts/bench_arm.sh` prints speed and hashes)
+- No build type enables the sanitizers (the block in `cloudini_lib/CMakeLists.txt` is commented out): pass
+  `-DCMAKE_CXX_FLAGS='-fsanitize=address,undefined'`
 - Custom intrinsics for SIMD operations in `include/cloudini_lib/intrinsics.hpp`
 - Field encoders support both lossy (quantized floats) and lossless compression modes
 
@@ -666,7 +678,9 @@ src/
 ├── v4_codec.cpp              # V4 point-by-point codec
 ├── v5_codec.cpp              # V5 adaptive integer sections
 ├── v6_codec.cpp              # V6 residual streams (see docs/v6_format.html)
-├── varint_block.hpp          # SSE4.1 block varint unpacking used by the V5/V6 decoders
+├── varint_block.hpp          # SSE4.1 kernels: 4 varints per step, packed (V5/V6 encoders) and unpacked (decoders)
+├── varint_block.cpp          # Reader of a whole varint stream, built on them
+├── simd.hpp                  # CLOUDINI_SSE41 and the intrinsics: SSE4.1, or sse2neon on 64-bit ARM
 ├── field_encoder.cpp         # Encoder implementations (FloatN, Int, XOR)
 ├── field_decoder.cpp         # Decoder implementations
 ├── ros_msg_utils.cpp         # ROS message utilities

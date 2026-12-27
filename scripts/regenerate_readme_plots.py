@@ -8,8 +8,10 @@ in cloudini_lib/samples. scripts/readme_bench.cpp is built against build_release
 first) and run twice pinned to one core; speeds are the best of the two runs.
 
     python3 scripts/regenerate_readme_plots.py [--cpu 8]
+
+With --manifest FILE it only writes the list of clouds that readme_bench reads (used by bench_arm.sh).
 """
-import argparse, json, os, subprocess, sys
+import argparse, glob, json, os, subprocess, sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(REPO, "build_release")
@@ -17,21 +19,26 @@ DATA = os.path.join(REPO, "DATA", "v6_bench")
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--cpu", default="8", help="core to pin the benchmark to")
+ap.add_argument("--data", default=DATA, help="folder of the clouds")
+ap.add_argument("--manifest",
+                help="write the manifest to this file and exit; without the data folder, only the Hesai sample")
 args = ap.parse_args()
+if not args.manifest and not os.path.isdir(args.data):
+    sys.exit(f"{args.data} not found")
 
-manifest = os.path.join(BUILD, "readme_bench_manifest.txt")
+manifest = args.manifest or os.path.join(BUILD, "readme_bench_manifest.txt")
 with open(manifest, "w") as f:
-    for d in sorted(os.listdir(DATA)):
-        meta = os.path.join(DATA, d, "meta.json")
-        if not os.path.exists(meta):
-            continue
+    for meta in sorted(glob.glob(os.path.join(args.data, "*", "meta.json"))):
+        folder = os.path.dirname(meta)
         j = json.load(open(meta))
-        f.write(f"D {d} {j['point_step']} {j['name']}\n")
+        f.write(f"D {os.path.basename(folder)} {j['point_step']} {j['name']}\n")
         for fl in j["fields"]:
             f.write(f"F {fl['offset']} {fl['type']} {fl['name']}\n")
         for fr in j["frames"]:
-            f.write(f"C {fr['width']} {fr['height']} {os.path.join(DATA, d, fr['file'])}\n")
+            f.write(f"C {fr['width']} {fr['height']} {os.path.join(folder, fr['file'])}\n")
     f.write(f"H hesai {os.path.join(REPO, 'cloudini_lib', 'samples', 'dds_message.bin')} Hesai sample\n")
+if args.manifest:
+    sys.exit()
 
 exe = os.path.join(BUILD, "readme_bench")
 subprocess.run(["g++", "-O3", "-DNDEBUG", "-std=gnu++20", "-I" + os.path.join(REPO, "cloudini_lib", "include"),

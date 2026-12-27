@@ -517,6 +517,32 @@ TEST(FieldEncoders, FloatGorilla_EdgeCases_Float32) {
       input, /*chunk_points=*/input.size() + 1, 7);
 }
 
+// The bytes written by release 1.5.1.
+TEST(FieldEncoders, FloatGorilla_SameBytesAsRelease) {
+  using namespace Cloudini;
+  auto encoded = [](const auto& values) {
+    using FloatType = typename std::decay_t<decltype(values)>::value_type;
+    FieldEncoderFloat_Gorilla<FloatType> encoder(0);
+    std::vector<uint8_t> bytes(200);
+    BufferView out(bytes.data(), bytes.size());
+    encoder.encodePoints(reinterpret_cast<const uint8_t*>(values.data()), sizeof(FloatType), values.size(), out);
+    bytes.resize(bytes.size() - out.size());
+    return bytes;
+  };
+  EXPECT_EQ(
+      encoded(std::vector<float>{1.5f, 1.5f, 1.25f, 1.75f, -3.0e10f, 0.0f, 1.0e-40f, 123.456f}),
+      (std::vector<uint8_t>{
+       0x00, 0x00, 0xC0, 0x3F, 0x00, 0xA7, 0x60, 0x09, 0x03, 0x6F, 0x47, 0xF8, 0xF3, 0x0E, 0xED, 0x08,
+       0xBF, 0xA1, 0x01, 0x85, 0x2D, 0x02, 0x00, 0x00, 0x07, 0x6F, 0xF7, 0xFF, 0x5E, 0x08}));
+  EXPECT_EQ(
+      encoded(std::vector<double>{1.5, 1.5, 1.25, 1.75, -1.0 / 3.0, 5e-324, 1703600000.123456, 1703600000.123457}),
+      (std::vector<uint8_t>{
+       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F, 0x00, 0xB3, 0x60, 0x09, 0x83, 0xBF, 0xAA, 0xAA,
+       0xAA, 0xAA, 0xAA, 0x2A, 0x05, 0x10, 0x51, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0xFF, 0x02, 0xD5,
+       0x9A, 0x1F, 0x80, 0xDF, 0x8A, 0x65, 0x07, 0x01, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+       0x00}));
+}
+
 // Corrupted Gorilla records are rejected instead of shifting out of range.
 TEST(FieldEncoders, FloatGorilla_RejectsInvalidWindows) {
   using namespace Cloudini;
@@ -536,6 +562,38 @@ TEST(FieldEncoders, FloatGorilla_RejectsInvalidWindows) {
   EXPECT_THROW(decodeSecond(std::vector<uint8_t>(10, 0xFF)), std::runtime_error);
   // the largest valid window: leading 0, meaningful 64
   EXPECT_NO_THROW(decodeSecond({0x83, 0x1F, 0, 0, 0, 0, 0, 0, 0, 0}));
+}
+
+// A record that does not fit the output throws and writes nothing; an empty input throws.
+TEST(FieldEncoders, FloatGorilla_OutputTooSmallAndEmptyInput) {
+  using namespace Cloudini;
+  const double values[3] = {1.5, 1.3, -1.0 / 3.0};  // the first one, or one after it: records of 8, 9 and 10 bytes
+  const size_t sizes[3] = {8, 9, 10};
+  for (int k = 0; k < 3; ++k) {
+    for (size_t room = 0; room <= sizes[k]; ++room) {
+      FieldEncoderFloat_Gorilla<double> encoder(0);
+      std::vector<uint8_t> first(16);
+      BufferView first_out(first.data(), first.size());
+      if (k > 0) {
+        encoder.encode(ConstBufferView(reinterpret_cast<const uint8_t*>(&values[0]), sizeof(double)), first_out);
+      }
+      std::vector<uint8_t> bytes(room + 16, 0xAB);
+      BufferView out(bytes.data(), room);
+      const ConstBufferView point(reinterpret_cast<const uint8_t*>(&values[k]), sizeof(double));
+      if (room < sizes[k]) {
+        EXPECT_THROW(encoder.encode(point, out), std::runtime_error) << room;
+        EXPECT_EQ(bytes, std::vector<uint8_t>(room + 16, 0xAB)) << room;
+      } else {
+        EXPECT_EQ(encoder.encode(point, out), sizes[k]);
+        EXPECT_EQ(bytes[room], 0xAB);
+      }
+    }
+  }
+  FieldDecoderFloat_Gorilla<double> decoder(0);
+  double value = 0;
+  ConstBufferView empty;
+  EXPECT_THROW(
+      decoder.decode(empty, BufferView(reinterpret_cast<uint8_t*>(&value), sizeof(value))), std::runtime_error);
 }
 
 // Full PointcloudEncoder/Decoder round-trip in LOSSLESS mode across multiple
@@ -1378,6 +1436,7 @@ TEST(FieldEncoders, CorruptedPayloadNeverReadsPastTheEnd) {
     std::vector<uint8_t> good_point;  // stage-1 bytes of one well-formed point
     std::vector<uint8_t> last_point;  // stage-1 bytes of the damaged last point
     std::vector<uint8_t> versions;
+    std::vector<uint8_t> first_point = {};  // stage-1 bytes of the first point, when it is not like the others
   };
   const std::vector<Case> cases = {
       // x, y, z, intensity as one vector of four varints, then a uint8 label stored as is
@@ -1408,13 +1467,31 @@ TEST(FieldEncoders, CorruptedPayloadNeverReadsPastTheEnd) {
        {0x81, 0x01, 0x03},
        {0x81, 0x01},
        {4}},  // in V5 the int32 field is an adaptive section, not a per-point varint
+      // lossless double: a raw value, repeated values, then a new window of 64 bits (10 bytes) without its end
+      {"gorilla",
+       {{"stamp", 0, FieldType::FLOAT64, std::nullopt}},
+       8,
+       EncodingOptions::LOSSY,
+       {0x00},
+       {0x83, 0x1F, 1, 2, 3, 4, 5, 6, 7},
+       {4, 5, 6},
+       {0, 0, 0, 0, 0, 0, 0xF8, 0x3F}},
+      {"gorilla, nothing left",
+       {{"stamp", 0, FieldType::FLOAT64, std::nullopt}},
+       8,
+       EncodingOptions::LOSSY,
+       {0x00},
+       {},
+       {4, 5, 6},
+       {0, 0, 0, 0, 0, 0, 0xF8, 0x3F}},
   };
 
   constexpr size_t kGoodPoints = 50;
   for (const auto& c : cases) {
     std::vector<uint8_t> payload(sizeof(uint32_t));
     for (size_t i = 0; i < kGoodPoints; ++i) {
-      payload.insert(payload.end(), c.good_point.begin(), c.good_point.end());
+      const auto& point = i == 0 && !c.first_point.empty() ? c.first_point : c.good_point;
+      payload.insert(payload.end(), point.begin(), point.end());
     }
     payload.insert(payload.end(), c.last_point.begin(), c.last_point.end());
     const uint32_t chunk_size = static_cast<uint32_t>(payload.size() - sizeof(uint32_t));

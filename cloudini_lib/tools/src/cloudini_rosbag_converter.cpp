@@ -196,7 +196,8 @@ int main(int argc, char** argv) {
        "operations applied per message before encoding: drop NaN points, voxel-dedupe "
        "at the xyz resolution (first occurrence wins; order preserved), and quantize "
        "FLOAT64 fields without a resolution to 1us (typically per-point timestamps). "
-       "Roughly halves output size on real LIDAR with stage-2 ZSTD. Lossy on NaN "
+       "The first two are skipped when a sample shows that they would make the output "
+       "larger, as in many clouds stored as a complete grid. Lossy on NaN "
        "positions, mm-coincident duplicates, and sub-microsecond FLOAT64 precision.")  //
       ("m,method", "Compression method to use when writing data back to mcap ('zstd', 'none')",
        cxxopts::value<std::string>()->default_value("zstd"))  //

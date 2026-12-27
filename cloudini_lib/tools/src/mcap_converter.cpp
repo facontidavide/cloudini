@@ -287,6 +287,7 @@ void McapConverter::encodePointClouds(
   std::vector<uint8_t> compressed_dds_msg;
   // one encoder per channel, reused across its messages
   std::map<uint16_t, Cloudini::PointcloudEncoderCache> encoders;
+  std::map<uint16_t, cloudini_ros::VizPreprocessingState> viz_states;
 
   for (const auto& msg : reader_->readMessages(problem, reader_options)) {
     mcap::Message new_msg = msg.message;
@@ -309,12 +310,15 @@ void McapConverter::encodePointClouds(
     // Remove first all fields that have resolution 0.0 in the profile
     cloudini_ros::applyResolutionProfile(profile_resolutions_, pc_info.fields, default_resolution);
 
-    // Visualization-oriented lossy preprocessing: drop NaN, voxel-dedupe,
-    // 1µs FLOAT64. Applied after applyResolutionProfile so xyz fields have
+    // Visualization-oriented lossy preprocessing: drop NaN and voxel-dedupe
+    // (if the encoded cloud gets smaller), 1µs FLOAT64. Applied after applyResolutionProfile so xyz fields have
     // their resolutions set (used for the dedup voxel size). Modifies
-    // pc_info in place; sets pc_info.owned_data with the new bytes.
+    // pc_info in place.
     if (viz_lossy) {
-      cloudini_ros::applyVizLossyPreprocessing(pc_info);
+      auto& viz_state = viz_states[msg.channel->id];
+      viz_state.encoding_version = encoding_version_;
+      viz_state.refine_resolutions = refine_resolutions_;
+      cloudini_ros::applyVizLossyPreprocessing(pc_info, &viz_state);
     }
 
     auto encoding_info = cloudini_ros::toEncodingInfo(pc_info);
