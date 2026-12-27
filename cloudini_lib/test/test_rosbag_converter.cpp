@@ -218,6 +218,23 @@ TEST_F(RosbagConverter, LidarModel) {
   EXPECT_FALSE(convert("-d -y --lidar-model -f " + path("model/a.mcap")));
 }
 
+// Every combination of the options that change what is encoded converts, and decodes back
+TEST_F(RosbagConverter, CombinedOptions) {
+  writeBag({"bag_0.mcap"});
+  int n = 0;
+  for (const std::string viz : {"", "--viz "}) {
+    for (const std::string model : {"", "--lidar-model "}) {
+      for (const std::string refine : {"", "--no-refine "}) {
+        const std::string encoded = path("combined/" + std::to_string(n++) + ".mcap");
+        const std::string options = viz + model + refine;
+        ASSERT_TRUE(convert("-c -y " + options + "-f " + path("bag/bag_0.mcap") + " -o " + encoded)) << options;
+        EXPECT_TRUE(convert("-d -y -f " + encoded + " -o " + path("combined_back/a.mcap")))
+            << options << readFile(dir_ / "log.txt");
+      }
+    }
+  }
+}
+
 TEST_F(RosbagConverter, BagWithOneFile) {
   writeBag({"bag_0.mcap"});
   ASSERT_TRUE(convert("-c -f " + path("bag")));
