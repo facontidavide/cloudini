@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -308,6 +309,24 @@ constexpr size_t kVizMaxTileWidth = 512;
 // there, the cloud with all its points is much larger, and the sample must show it.
 constexpr size_t kVizHeadPoints = Cloudini::detail::kV6LagDetectPoints;
 
+// Appends the points of [first, last) that have keep[i] != 0 to `out`, one copy per run of them.
+void appendKeptPoints(
+    const uint8_t* points, size_t point_step, const std::vector<uint8_t>& keep, size_t first, size_t last,
+    std::vector<uint8_t>& out) {
+  while (first < last) {
+    if (!keep[first]) {
+      ++first;
+      continue;
+    }
+    size_t run_end = first + 1;
+    while (run_end < last && keep[run_end]) {
+      ++run_end;
+    }
+    out.insert(out.end(), points + first * point_step, points + run_end * point_step);
+    first = run_end;
+  }
+}
+
 // Encoded size of a small cloud (ZSTD is the usual stage 2, of the encoder or of the MCAP file).
 size_t encodedSize(Cloudini::EncodingInfo info, const std::vector<uint8_t>& points, size_t width, size_t height) {
   if (points.empty()) {
@@ -342,11 +361,10 @@ bool dropPaysOnSample(
     kept.clear();
     for (const auto& [first, count] : ranges) {
       all.insert(all.end(), points + first * point_step, points + (first + count) * point_step);
-      for (size_t i = first; i < first + count; ++i) {
-        if (keep[i]) {
-          kept.insert(kept.end(), points + i * point_step, points + (i + 1) * point_step);
-        }
-      }
+    }
+    kept.reserve(all.size());
+    for (const auto& [first, count] : ranges) {
+      appendKeptPoints(points, point_step, keep, first, first + count, kept);
     }
     // the same resolutions for both clouds
     Cloudini::EncodingInfo sample_info = info;
@@ -373,7 +391,13 @@ bool dropPaysOnSample(
     for (size_t block = 0; block < kVizSampleBlocks; ++block) {
       ranges.emplace_back(head + block * spacing + (spacing - block_points) / 2, block_points);
     }
-    return sizeChange(ranges, 1) < 0;
+    const bool drops_points = std::any_of(ranges.begin(), ranges.end(), [&keep](const Range& range) {
+      const auto begin = keep.begin() + static_cast<std::ptrdiff_t>(range.first);
+      const auto end = begin + static_cast<std::ptrdiff_t>(range.second);
+      return std::find(begin, end, uint8_t{0}) != end;
+    });
+    // without one, both clouds of the sample are the same
+    return drops_points && sizeChange(ranges, 1) < 0;
   }
 
   const auto dropPaysOnTiles = [&](size_t blocks, size_t max_tile_width) {
@@ -529,14 +553,9 @@ void applyVizLossyPreprocessing(RosPointCloud2& pc_info, VizPreprocessingState* 
   }
 
   // Replace pc_info's data view with a new owned buffer.
-  std::vector<uint8_t> out(kept * pc_info.point_step);
-  uint8_t* out_ptr = out.data();
-  for (size_t i = 0; i < n_in; ++i) {
-    if (keep[i]) {
-      std::memcpy(out_ptr, cloud_data.data() + i * pc_info.point_step, pc_info.point_step);
-      out_ptr += pc_info.point_step;
-    }
-  }
+  std::vector<uint8_t> out;
+  out.reserve(kept * pc_info.point_step);
+  appendKeptPoints(cloud_data.data(), pc_info.point_step, keep, 0, n_in, out);
   pc_info.owned_data = std::move(out);
   pc_info.data = Cloudini::ConstBufferView(pc_info.owned_data.data(), pc_info.owned_data.size());
   pc_info.width = static_cast<uint32_t>(kept);

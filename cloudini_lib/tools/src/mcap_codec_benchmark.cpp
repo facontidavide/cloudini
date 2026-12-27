@@ -208,8 +208,8 @@ void printTable(const std::string& title, const TopicStats& st, bool show_zstd) 
 // understanding what --viz will do on a given bag without running the full
 // throughput sweep.
 void explainOneMessage(
-    const std::string& topic, const cloudini_ros::RosPointCloud2& base_pc_info,
-    const Cloudini::EncodingInfo& base_info) {
+    const std::string& topic, const cloudini_ros::RosPointCloud2& base_pc_info, const Cloudini::EncodingInfo& base_info,
+    cloudini_ros::VizPreprocessingState viz_state) {
   using namespace Cloudini;
   std::cout << "\n========================================================================\n";
   std::cout << "Topic: " << topic << "\n";
@@ -227,7 +227,7 @@ void explainOneMessage(
 
   // Run viz preprocessing on a copy and report what changed.
   cloudini_ros::RosPointCloud2 pc_copy = base_pc_info;
-  cloudini_ros::applyVizLossyPreprocessing(pc_copy);
+  cloudini_ros::applyVizLossyPreprocessing(pc_copy, &viz_state);
   const size_t n_after = pc_copy.data.size() / std::max<uint32_t>(1u, pc_copy.point_step);
   std::cout << "\n  After --viz preprocessing:\n";
   std::cout << "    points: " << n_in << " -> " << n_after << "  (removed " << (n_in - n_after) << " = ";
@@ -424,7 +424,11 @@ int main(int argc, char** argv) {
       }
       cloudini_ros::applyResolutionProfile(profile, pc_info.fields, default_resolution);
       Cloudini::EncodingInfo base = cloudini_ros::toEncodingInfo(pc_info);
-      explainOneMessage(topic, pc_info, base);
+      // the decision of the --mode that is benchmarked, V6 when there is none
+      cloudini_ros::VizPreprocessingState viz_state;
+      viz_state.encoding_version = modeVersion(only_mode >= 0 ? static_cast<Mode>(only_mode) : Mode::V6_VIZ);
+      viz_state.refine_resolutions = refine && viz_state.encoding_version == 6;
+      explainOneMessage(topic, pc_info, base, viz_state);
 
       bool all_done = true;
       for (const auto& [_, t] : pc_channels) {
