@@ -221,8 +221,9 @@ void convertCompressedCloudToPointCloud2(const RosPointCloud2& pc_info, std::vec
 struct VizPreprocessingState {
   uint8_t encoding_version = Cloudini::kEncodingVersion;
   bool refine_resolutions = true;  // as in convertPointCloud2ToCompressedCloud
-  // PointcloudEncoder::setLidarModel. With the model the decision encodes the whole cloud twice, not samples:
-  // the model is fitted to the grid of the sensor, which a part of the cloud does not have.
+  // PointcloudEncoder::setLidarModel. With the model the decision encodes each of the two candidates (all points, kept
+  // points) twice, and the whole cloud, not samples: the model is fitted to the grid of the sensor, which a part of the
+  // cloud does not have.
   int lidar_model = 0;
 
   bool drop_points = true;  // the last decision

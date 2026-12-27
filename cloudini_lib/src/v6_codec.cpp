@@ -92,9 +92,9 @@ namespace Cloudini::detail {
 //   regular columns    every other non-integer field: its V4 field encoder run over the points.
 //   integer sections   the V5 adaptive sections.
 //   column sections    (version 7) one per listed field, in any order: u8 index of the field, u8 coding
-//                        (V7ColumnCoding), then a varint per coded point, the residual of the value (an integer of 32
-//                        bits, or the quantized float) against the predictor, modulo 2^32. The predictors work in rows
-//                        of K values, see v7MedianRows.
+//                        (the kColumn* constants), then a varint per coded point, the residual of the value (an integer
+//                        of 32 bits, or the quantized float) against the predictor, modulo 2^32. The predictors work in
+//                        rows of K values, see v7MedianRows.
 //
 // The decoder rejects a message with a reserved bit or value, or with a number beyond the limits in v6_spin_model.hpp.
 //
@@ -159,7 +159,7 @@ constexpr size_t kV6ProbePoints = 4096;
 // The correction byte of a point whose corrections have varints of their own.
 constexpr uint8_t kV6SpinEscape = 27;
 // Residuals of the azimuths that are fitted to every cloud: in units of 2^12 * 2^-32 turns, 6 microradians.
-constexpr int kMovingColumnsShift = 12;
+constexpr int kRefitColumnsShift = 12;
 // Flags of a spin section.
 constexpr uint8_t kSpinHasParameters = 1;
 constexpr uint8_t kSpinPlanes = 2;
@@ -334,7 +334,7 @@ V6GeometryHeader readV6GeometryHeader(ConstBufferView& input, size_t n, uint8_t 
   if (version >= 7) {
     decode(input, header.planes);
     if (header.planes > 7) {
-      throw std::runtime_error("V6: unknown stream layout");
+      throw std::runtime_error("V7: unknown stream layout");
     }
   }
   const uint64_t x_bytes = readUVarint(input);
@@ -1198,14 +1198,15 @@ bool buildV6StreamsFused(
   });
 }
 
-// Two-pass coding: the residual streams of the first `count` points of a quantized chunk, one axis at a time.
-void buildV6Streams(const V6ChunkGeometry& chunk, size_t count, V6Predictor predictor, size_t lag, V6Streams& streams) {
+// Two-pass coding: the residual streams of a quantized chunk, one axis at a time.
+void buildV6Streams(const V6ChunkGeometry& chunk, V6Predictor predictor, size_t lag, V6Streams& streams) {
+  const size_t count = chunk.points;
   reserveV6Streams(streams, count);
   const uint8_t* valid = chunk.mask == V6MaskKind::None ? nullptr : chunk.valid.data();
   withV6Predictor(predictor, [&](auto predictor_tag) {
     for (size_t axis = 0; axis < 3; ++axis) {
       streams.size[axis] = encodeV6Axis<decltype(predictor_tag)::value>(
-          chunk.quantized.data() + axis * chunk.points, chunk.nan.data() + axis * chunk.points, valid, count, lag,
+          chunk.quantized.data() + axis * count, chunk.nan.data() + axis * count, valid, count, lag,
           streams.history.data() + axis * count, streams.data[axis].data());
     }
   });
@@ -1623,13 +1624,12 @@ bool overlap(const PointField& a, const PointField& b) {
          uint64_t{b.offset} < uint64_t{a.offset} + SizeOf(a.type);
 }
 
-// The decoder can restore the first `count` values of a field from the distances: they are distances at the
+// The decoder can restore the values of a field at the points of a chunk from the distances: they are distances at the
 // valid points and 0 at the others.
-bool areV6Distances(
-    const V6ChunkGeometry& chunk, size_t count, const std::vector<int64_t>& values, const V6SpinModel& model) {
+bool areV6Distances(const V6ChunkGeometry& chunk, const std::vector<int64_t>& values, const V6SpinModel& model) {
   const int64_t limit = model.maxDistance();
   bool ok = true;
-  for (size_t i = 0; i < count; ++i) {
+  for (size_t i = 0; i < chunk.points; ++i) {
     ok &= chunk.valid[i] ? (values[i] >= 0 && values[i] < limit) : values[i] == 0;
   }
   return ok;
@@ -1675,12 +1675,13 @@ struct V6SpinProjection {
 #endif
 };
 
-// Codes the corrections of the first `count` points of a quantized chunk, whose first point is point `first` of
+// Codes the corrections of the points of a quantized chunk, whose first point is point `first` of
 // the cloud, at `points`. Their distances are streams.field when `linked`, else it computes them. False when the model
 // cannot code them: a value too large, or a point with some but not all axes NaN.
 bool codeV6SpinCorrections(
-    const V6Geometry& geometry, const uint8_t* points, size_t point_step, const V6ChunkGeometry& chunk, size_t count,
-    size_t first, const V6SpinModel& model, const V6RingGrid* grid, bool linked, V6SpinStreams& streams) {
+    const V6Geometry& geometry, const uint8_t* points, size_t point_step, const V6ChunkGeometry& chunk, size_t first,
+    const V6SpinModel& model, const V6RingGrid* grid, bool linked, V6SpinStreams& streams) {
+  const size_t count = chunk.points;
   streams.distance.assign(count, 0);
   uint8_t* code = streams.data[1].ensure(count);
   uint8_t* escape = streams.data[2].ensure(3 * count * kMaxVarintBytes);
@@ -1723,7 +1724,7 @@ bool codeV6SpinCorrections(
                         ? readF32(points + i * point_step + geometry.offset[from]) * geometry.inv_resolution_f[from]
                         : static_cast<float>(q[axis]);
         }
-        if (model.moves()) {
+        if (model.has_motion) {
           v = model.motion_back[column].back(v);
         } else {
           v = {v[0] - centre[0], v[1] - centre[1], v[2] - centre[2]};
@@ -1753,12 +1754,12 @@ bool codeV6SpinCorrections(
 
 // After codeV6SpinCorrections, with the distances of a field: divides them by the largest divisor of `divisor` that
 // all have, and returns it. A sensor may report its ranges in steps of several units.
-int64_t divideV6SpinDistances(const V6ChunkGeometry& chunk, size_t count, int64_t divisor, V6SpinStreams& streams) {
-  for (size_t i = 0; i < count && divisor != 1; ++i) {
+int64_t divideV6SpinDistances(const V6ChunkGeometry& chunk, int64_t divisor, V6SpinStreams& streams) {
+  for (size_t i = 0; i < chunk.points && divisor != 1; ++i) {
     divisor = chunk.valid[i] ? std::gcd(divisor, streams.distance[i]) : divisor;
   }
   if (divisor > 1) {
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0; i < chunk.points; ++i) {
       streams.distance[i] /= divisor;  // 0 at the invalid points
     }
   }
@@ -1777,8 +1778,8 @@ void codeV6SpinDistances(
 }
 
 // The same after codeV6SpinCorrections.
-void codeV6SpinDistances(
-    const V6ChunkGeometry& chunk, size_t count, V6Predictor predictor, size_t lag, V6SpinStreams& streams) {
+void codeV6SpinDistances(const V6ChunkGeometry& chunk, V6Predictor predictor, size_t lag, V6SpinStreams& streams) {
+  const size_t count = chunk.points;
   int32_t* const distance = streams.distance32.ensure(count + 4);
   std::copy_n(streams.distance.data(), count, distance);  // below 2^22
   codeV6SpinDistances(distance, chunk.valid.data(), count, predictor, lag, streams);
@@ -2087,13 +2088,13 @@ bool encodeV6SpinBlocks(
   };
   if (!field) {
     const std::type_identity<void> type;
-    if (model.moves()) {
+    if (model.has_motion) {
       return grid ? with_grid(type, std::true_type{}, std::true_type{})
                   : with_grid(type, std::false_type{}, std::true_type{});
     }
     return with_type(type);
   }
-  if (model.moves()) {
+  if (model.has_motion) {
     return false;  // the encoder fits a motion only to distances from the points
   }
   switch (field->type) {
@@ -2114,16 +2115,16 @@ bool encodeV6SpinBlocks(
 }
 #endif
 
-// The predictor of the distances with the smallest stream on the first `count` points.
-V6Predictor chooseV6SpinPredictor(const V6ChunkGeometry& chunk, size_t count, size_t lag, V6SpinStreams& streams) {
+// The predictor of the distances of a chunk with the smallest stream.
+V6Predictor chooseV6SpinPredictor(const V6ChunkGeometry& chunk, size_t lag, V6SpinStreams& streams) {
   V6Predictor best = V6Predictor::Previous;
   size_t best_bytes = std::numeric_limits<size_t>::max();
   constexpr V6Predictor kCandidates[4] = {
       V6Predictor::Previous, V6Predictor::SecondOrder, V6Predictor::LagK, V6Predictor::Median};
-  const size_t candidates = (lag > 1 && lag + 1 < count) ? 4 : 2;
+  const size_t candidates = (lag > 1 && lag + 1 < chunk.points) ? 4 : 2;
   for (size_t k = 0; k < candidates; ++k) {
     const V6Predictor candidate = kCandidates[k];
-    codeV6SpinDistances(chunk, count, candidate, lag, streams);
+    codeV6SpinDistances(chunk, candidate, lag, streams);
     if (streams.size[0] < best_bytes) {
       best_bytes = streams.size[0];
       best = candidate;
@@ -2142,7 +2143,7 @@ std::vector<uint8_t> serializeV6SpinModel(const V6SpinModel& model, const V6Spin
   }
   const auto kind = static_cast<uint8_t>(storage.columns.kind);
   out.push_back(static_cast<uint8_t>(
-      kind | (model.hasFrame() ? kSpinHasFrame : 0) | (model.moves() ? kSpinHasMotion : 0) |
+      kind | (model.hasFrame() ? kSpinHasFrame : 0) | (model.has_motion ? kSpinHasMotion : 0) |
       (model.places.empty() ? 0 : kSpinHasPlaces)));
   auto append = [&out](int64_t value) {
     uint8_t bytes[kMaxVarintBytes];
@@ -2181,7 +2182,7 @@ std::vector<uint8_t> serializeV6SpinModel(const V6SpinModel& model, const V6Spin
     out.push_back(static_cast<uint8_t>(model.axis));
     std::for_each(model.centre.begin(), model.centre.end(), append);
   }
-  if (model.moves()) {
+  if (model.has_motion) {
     std::for_each(model.motion.speed.begin(), model.motion.speed.end(), append);
     std::for_each(model.motion.tilt.begin(), model.motion.tilt.end(), append);
   }
@@ -2414,7 +2415,7 @@ class V6CloudEncoder {
     }
     const bool organized = info_.height > 1 && info_.width >= kSpinMinColumns;
     const size_t field = ringField();
-    if (field == kNoField || info_.version < 7) {
+    if (field == kNoField) {
       return organized;
     }
     V6RingGrid& grid = state_.scratch->grid;
@@ -2501,8 +2502,9 @@ class V6CloudEncoder {
   void refitSpinColumns(const uint8_t* cloud) {
     const bool same_width = state_.spin_width == spin_width_;
     if (state_.spin_model.empty() || !hasRowsOfState() ||
-        (state_.spin_moves && state_.spin_stale && !(state_.spin_model.moves() && state_.spin_fit_wait > 0)) ||
-        (!state_.spin_moves && ((same_width && !state_.spin_stale) || state_.spin_refit_failed))) {
+        (state_.refit_every_cloud && state_.spin_stale &&
+         !(state_.spin_model.has_motion && state_.spin_fit_wait > 0)) ||
+        (!state_.refit_every_cloud && ((same_width && !state_.spin_stale) || state_.spin_refit_failed))) {
       return;
     }
     V6SpinModel model = state_.spin_model;
@@ -2515,30 +2517,30 @@ class V6CloudEncoder {
       return;
     }
     std::optional<V6EncoderState> before;
-    if (!state_.spin_moves && !same_width) {
+    if (!state_.refit_every_cloud && !same_width) {
       before = state_;
     }
     V6SpinStorage& storage = state_.spin_storage;
-    storage.columns = stepV6SpinColumns(model, kMovingColumnsShift);
+    storage.columns = stepV6SpinColumns(model, kRefitColumnsShift);
     setV6SpinColumns(storage.columns, model);
     state_.spin_parameters = serializeV6SpinModel(model, storage);
     state_.spin_model = std::move(model);
     state_.spin_width = spin_width_;
     state_.spin_predictors.resize(
         state_.chunks.size(), state_.spin_predictors.empty() ? ChunkChoice::kNotProbed : state_.spin_predictors.back());
-    if (!state_.spin_moves) {
-      state_.spin_moves = true;
+    if (!state_.refit_every_cloud) {
+      state_.refit_every_cloud = true;
       state_.spin_points = state_.spin_misses = 0;
       probeSpin(cloud, /*refit=*/false);
       // A few more points are off than after a whole fit. With many more it is another sensor; but not for a model with
       // a motion, which moves the points off the rows of the first cloud: there only the measured size counts.
       const double share = static_cast<double>(state_.spin_misses) / std::max<double>(1.0, state_.spin_points);
       const double fit_share = state_.spin_fit_share.value_or(share);
-      state_.spin_moves = !state_.spin_model.empty() &&
-                          (state_.spin_model.moves() || share <= std::max(1.5 * fit_share, fit_share + 0.1));
-      state_.spin_stale = !state_.spin_moves;
+      state_.refit_every_cloud = !state_.spin_model.empty() &&
+                                 (state_.spin_model.has_motion || share <= std::max(1.5 * fit_share, fit_share + 0.1));
+      state_.spin_stale = !state_.refit_every_cloud;
       state_.spin_points = state_.spin_misses = 0;
-      if (state_.spin_moves) {
+      if (state_.refit_every_cloud) {
         state_.spin_fit_share = share;  // what to expect of the next clouds
       }
       if (state_.spin_stale && before) {            // the next cloud may be of the size of the model again
@@ -2546,7 +2548,7 @@ class V6CloudEncoder {
         before->lag = state_.lag;
         state_ = std::move(*before);
       }
-      state_.spin_refit_failed = !state_.spin_moves;
+      state_.spin_refit_failed = !state_.refit_every_cloud;
     }
   }
 
@@ -2795,7 +2797,7 @@ class V6CloudEncoder {
       }
       if (linked) {
         readV6IntColumn(points, info_.point_step, info_.fields[candidate.field], count, probe.field);
-        if (!areV6Distances(probe.chunk, count, probe.field, candidate.model)) {
+        if (!areV6Distances(probe.chunk, probe.field, candidate.model)) {
           continue;
         }
       }
@@ -2818,8 +2820,7 @@ class V6CloudEncoder {
       for (Probe& probe : probes) {
         spin.field.swap(probe.field);
         if (codeV6SpinCorrections(
-                geometry_, probe.points, info_.point_step, probe.chunk, probe.chunk.points, probe.first, model, grid_,
-                linked, spin)) {
+                geometry_, probe.points, info_.point_step, probe.chunk, probe.first, model, grid_, linked, spin)) {
           cost += probe.scale * static_cast<double>(compressedSize(spin.stream(1)) + compressedSize(spin.stream(2)));
         }
         spin.field.swap(probe.field);
@@ -2861,7 +2862,7 @@ class V6CloudEncoder {
       return;
     }
     state_.spin_fit_share.reset();
-    state_.spin_moves = state_.spin_refit_failed = false;  // of the model before
+    state_.refit_every_cloud = state_.spin_refit_failed = false;  // of the model before
     const size_t range_field = state_.lidar_model >= 2 ? rangeField() : kNoField;
     for (const size_t field : {range_field, kNoField}) {
       for (SpinCandidate& candidate : fitSpin(cloud, field)) {
@@ -2882,7 +2883,7 @@ class V6CloudEncoder {
   std::pair<size_t, size_t> sizeWithRangeField(const uint8_t* points, size_t n, V6Predictor predictor) {
     V6EncoderScratch& scratch = *state_.scratch;
     const uint8_t* const valid = scratch.chunk.valid.data();
-    codeV6SpinDistances(scratch.chunk, n, predictor, *state_.lag, scratch.spin);
+    codeV6SpinDistances(scratch.chunk, predictor, *state_.lag, scratch.spin);
     std::vector<uint8_t> both(scratch.spin.data[0].data(), scratch.spin.data[0].data() + scratch.spin.size[0]);
     thread_local ScratchArray<int32_t> values;
     readV7Column(info_.fields[rangeField()], points, info_.point_step, n, values.ensure(n + 4));
@@ -2895,7 +2896,7 @@ class V6CloudEncoder {
     return {compressedSize(both), compressedSize({scratch.column_stream.data(), size})};
   }
 
-  // Compares a model with the standard predictors on the first points of each chunk, by the size after stage 2:
+  // Compares a model with the standard predictors on each chunk, by the size after stage 2:
   // the corrections are nearly all the same byte, a whole byte each before it. A chunk uses the model when it
   // saves at least 10%, the cloud when that also pays for the parameters and saves more than `best_saved` bytes: the
   // model is then the one of the state, and `best_saved` what it saves: at least that when it is the only candidate.
@@ -2917,50 +2918,48 @@ class V6CloudEncoder {
           continue;  // raw
         }
       }
-      const size_t probe = n;
-      quantizeV6Chunk(
-          geometry_, points, info_.point_step, probe, chunk, scanV6MaskKind(geometry_, points, info_.point_step, n));
+      quantizeV6Chunk(geometry_, points, info_.point_step, n, chunk);
       if (chunk.raw) {
         continue;
       }
       if (linked) {
-        readV6IntColumn(points, info_.point_step, info_.fields[candidate.field], probe, scratch.spin.field);
-        if (!areV6Distances(chunk, probe, scratch.spin.field, candidate.model)) {
+        readV6IntColumn(points, info_.point_step, info_.fields[candidate.field], n, scratch.spin.field);
+        if (!areV6Distances(chunk, scratch.spin.field, candidate.model)) {
           continue;
         }
       }
       if (!codeV6SpinCorrections(
-              geometry_, points, info_.point_step, chunk, probe, first, candidate.model, grid_, linked, scratch.spin)) {
+              geometry_, points, info_.point_step, chunk, first, candidate.model, grid_, linked, scratch.spin)) {
         continue;
       }
       if (linked) {
-        divisor = std::gcd(divisor, divideV6SpinDistances(chunk, probe, 0, scratch.spin));
+        divisor = std::gcd(divisor, divideV6SpinDistances(chunk, 0, scratch.spin));
       }
       state_.spin_points += scratch.spin.size[1];
       state_.spin_misses += scratch.spin.misses;
-      V6Predictor predictor = chooseV6SpinPredictor(chunk, probe, *state_.lag, scratch.spin);
+      V6Predictor predictor = chooseV6SpinPredictor(chunk, *state_.lag, scratch.spin);
       size_t added = std::numeric_limits<size_t>::max();  // by the distances to the "range" field that is coded anyway
       size_t field_section = linked ? deltaSectionSize(scratch.spin.field) : 0;  // what linking the field saves
       if (linked && SizeOf(info_.fields[candidate.field].type) <= 4) {           // or a column section
         for (const V6Predictor p : {V6Predictor::Previous, predictor}) {
-          field_section = std::min(field_section, sizeWithRangeField(points, probe, p).second);
+          field_section = std::min(field_section, sizeWithRangeField(points, n, p).second);
         }
       }
       if (!linked && rangeField() != kNoField && SizeOf(info_.fields[rangeField()].type) == 4) {
-        const auto [previous, field_previous] = sizeWithRangeField(points, probe, V6Predictor::Previous);
+        const auto [previous, field_previous] = sizeWithRangeField(points, n, V6Predictor::Previous);
         const auto [both, field] = predictor == V6Predictor::Previous ? std::pair{previous, field_previous}
-                                                                      : sizeWithRangeField(points, probe, predictor);
+                                                                      : sizeWithRangeField(points, n, predictor);
         predictor = previous <= both ? V6Predictor::Previous : predictor;
         added = std::min(previous, both) - std::min({previous, both, field_previous, field});
       }
-      codeV6SpinDistances(chunk, probe, predictor, *state_.lag, scratch.spin);
+      codeV6SpinDistances(chunk, predictor, *state_.lag, scratch.spin);
       size_t spin = std::min(added, storedSize(scratch.spin.data[0], scratch.spin.size[0]));
       for (size_t k = 1; k < 3; ++k) {
         spin += compressedSize(scratch.spin.stream(k));
       }
       size_t standard = standard_sizes_[index] + field_section;
       if (standard_sizes_[index] == 0) {
-        buildV6Streams(chunk, probe, usablePredictor(choice, probe), *state_.lag, scratch.streams);
+        buildV6Streams(chunk, usablePredictor(choice, n), *state_.lag, scratch.streams);
         const auto model_is_better = [&] {  // whatever the next axes add
           return 10 * spin < 9 * standard && saved + static_cast<double>(standard) > static_cast<double>(spin);
         };
@@ -2972,7 +2971,7 @@ class V6CloudEncoder {
       }
       if (10 * spin < 9 * standard) {
         predictors[index] = static_cast<uint8_t>(predictor);
-        saved += static_cast<double>(standard - spin) * static_cast<double>(n) / static_cast<double>(probe);
+        saved += static_cast<double>(standard - spin);
       }
     }
     if (saved <= best_saved) {
@@ -3050,21 +3049,21 @@ class V6CloudEncoder {
       }
       if (linked) {
         readV6IntColumn(points, info_.point_step, info_.fields[state_.spin_field], n, scratch.spin.field);
-        linked = areV6Distances(scratch.chunk, n, scratch.spin.field, state_.spin_model);
+        linked = areV6Distances(scratch.chunk, scratch.spin.field, state_.spin_model);
       }
       if (!codeV6SpinCorrections(
-              geometry_, points, info_.point_step, scratch.chunk, n, first, state_.spin_model, grid_, linked,
+              geometry_, points, info_.point_step, scratch.chunk, first, state_.spin_model, grid_, linked,
               scratch.spin)) {
         return leave_model();
       }
       if (linked) {
-        const int64_t divisor = divideV6SpinDistances(scratch.chunk, n, state_.spin_divisor, scratch.spin);
+        const int64_t divisor = divideV6SpinDistances(scratch.chunk, state_.spin_divisor, scratch.spin);
         if (divisor != state_.spin_divisor) {
           state_.spin_divisor = static_cast<int32_t>(divisor);
           compareSpinSoon();  // which finds it again: these may be a few odd values
         }
       }
-      codeV6SpinDistances(scratch.chunk, n, header.predictor, header.lag, scratch.spin);
+      codeV6SpinDistances(scratch.chunk, header.predictor, header.lag, scratch.spin);
       header.mask = scratch.chunk.mask;
       packMask(scratch.chunk, n);
     }
@@ -3177,7 +3176,7 @@ class V6CloudEncoder {
       choice.mask = static_cast<uint8_t>(chunk.mask);
       header.predictor = usablePredictor(choice, n);
       header.mask = chunk.mask;
-      buildV6Streams(chunk, n, header.predictor, header.lag, scratch.streams);
+      buildV6Streams(chunk, header.predictor, header.lag, scratch.streams);
       packMask(chunk, n);
     }
     header.valid_bits = mask_bits;
@@ -4005,14 +4004,14 @@ V6SpinModel decodeV6SpinModel(ConstBufferView& input, const EncodingInfo& info, 
                          ? width <= uint64_t{info.width} * info.height && height > 0 && height <= V6RingGrid::kMaxRings
                          : width == info.width && height == info.height && height > 1;
   if (width == 0 || width > uint64_t{std::numeric_limits<int32_t>::max()} - 4 || !valid) {
-    throw std::runtime_error("V6: the spin model does not match the cloud size");
+    throw std::runtime_error("V7: the lidar model does not match the cloud size");
   }
   auto read = [&input](int64_t base, int64_t limit) {
     int64_t value = 0;
     input.trim_front(decodeVarint(input.data(), input.size(), value));
     value = wrapV6(uint64_t(base) + uint64_t(value));
     if (value > limit || value < -limit) {
-      throw std::runtime_error("V6: spin model parameter out of range");
+      throw std::runtime_error("V7: lidar model parameter out of range");
     }
     return value;
   };
@@ -4020,13 +4019,13 @@ V6SpinModel decodeV6SpinModel(ConstBufferView& input, const EncodingInfo& info, 
   uint8_t fraction = 0;
   decode(input, fraction);
   if (fraction < kSpinMinFraction || fraction > kSpinMaxFraction) {
-    throw std::runtime_error("V6: spin model precision out of range");
+    throw std::runtime_error("V7: lidar model precision out of range");
   }
   model.fraction = fraction;
   uint8_t scale = 0;
   decode(input, scale);
   if (scale > kSpinMaxScale) {
-    throw std::runtime_error("V6: spin model scale out of range");
+    throw std::runtime_error("V7: lidar model scale out of range");
   }
   model.scale = scale;
   uint8_t origin_shift = 0, direction_shift = 0, kind = 0;
@@ -4038,7 +4037,7 @@ V6SpinModel decodeV6SpinModel(ConstBufferView& input, const EncodingInfo& info, 
   kind &= static_cast<uint8_t>(~(kSpinHasFrame | kSpinHasMotion | kSpinHasPlaces));
   if ((moves && !has_frame) || (has_places && !rings) || origin_shift > kSpinMaxOriginShift ||
       direction_shift > kSpinMaxDirectionShift || kind > static_cast<uint8_t>(V6SpinColumns::StepResiduals)) {
-    throw std::runtime_error("V6: unknown layout of the spin model");
+    throw std::runtime_error("V7: unknown layout of the lidar model");
   }
   V6SpinColumnTable columns;
   columns.kind = static_cast<V6SpinColumns>(kind);
@@ -4046,7 +4045,7 @@ V6SpinModel decodeV6SpinModel(ConstBufferView& input, const EncodingInfo& info, 
   const size_t column_values =
       columns.kind == V6SpinColumns::CosSin ? 2 : (columns.kind == V6SpinColumns::Step ? 0 : 1);
   if ((column_values > 0 && input.size() / column_values < width) || input.size() / 6 < height) {
-    throw std::runtime_error("V6: truncated spin model");
+    throw std::runtime_error("V7: truncated lidar model");
   }
   model.cos.resize(width);
   model.sin.resize(width);
@@ -4068,7 +4067,7 @@ V6SpinModel decodeV6SpinModel(ConstBufferView& input, const EncodingInfo& info, 
       uint8_t shift = 0;
       decode(input, shift);
       if (shift > kSpinMaxResidualShift) {
-        throw std::runtime_error("V6: unknown layout of the spin model");
+        throw std::runtime_error("V7: unknown layout of the lidar model");
       }
       columns.shift = shift;
       columns.residuals.resize(width);
@@ -4092,7 +4091,7 @@ V6SpinModel decodeV6SpinModel(ConstBufferView& input, const EncodingInfo& info, 
     uint8_t axis = 0;
     decode(input, axis);
     if (axis > 2) {
-      throw std::runtime_error("V6: unknown axis of the spin model");
+      throw std::runtime_error("V7: unknown axis of the lidar model");
     }
     model.axis = axis;
     for (int64_t& value : model.centre) {
@@ -4114,7 +4113,7 @@ V6SpinModel decodeV6SpinModel(ConstBufferView& input, const EncodingInfo& info, 
     const auto below_height = [&] {
       const uint64_t value = readUVarint(input);
       if (value >= height) {
-        throw std::runtime_error("V7: malformed places of the rings");
+        throw std::runtime_error("V7: malformed places of the rings in the lidar model");
       }
       return static_cast<int32_t>(value);
     };
@@ -4123,7 +4122,7 @@ V6SpinModel decodeV6SpinModel(ConstBufferView& input, const EncodingInfo& info, 
     for (int32_t& place : model.places) {
       place = below_height();
       if (used[static_cast<size_t>(place)]) {
-        throw std::runtime_error("V7: two rings in the same place");
+        throw std::runtime_error("V7: two rings in the same place in the lidar model");
       }
       used[static_cast<size_t>(place)] = true;
     }
@@ -4165,7 +4164,7 @@ void storeV7Column(
       largest = _mm_max_epu32(largest, _mm_abs_epi32(load(k)));
     }
     // the values are floats, and so is the resolution: one rounding, as v6Reconstruct
-    if (maxLaneU32(largest) <= (1u << 24) && *field.resolution >= std::numeric_limits<float>::min()) {
+    if (maxLaneU32(largest) <= kV6BlockMaxFloatExact && *field.resolution >= std::numeric_limits<float>::min()) {
       const __m128 resolution4 = _mm_set1_ps(*field.resolution);
       store_all([&](uint8_t* p, __m128i v) {
         storeLanes<4>(p, point_step, _mm_castps_si128(_mm_mul_ps(_mm_cvtepi32_ps(v), resolution4)), 4);
@@ -4559,11 +4558,11 @@ std::pair<size_t, int32_t> decodeRings(
   decode(input, predictor);
   if (field <= kV6GeometryFields || field > info.fields.size() || !isV7RingField(info, field - 1u) ||
       predictor > kColumnPredictor || (v6UsesLag(static_cast<V6Predictor>(predictor)) && lag == 0)) {
-    throw std::runtime_error("V7: malformed rings in a spin section");
+    throw std::runtime_error("V7: malformed rings in a lidar model section");
   }
   const uint64_t first_column = readUVarint(input);
   if (first_column >= uint64_t{info.width} * info.height) {
-    throw std::runtime_error("V7: malformed rings in a spin section");
+    throw std::runtime_error("V7: malformed rings in a lidar model section");
   }
   int32_t* const rings = readV7Residuals(input, n, false);
   withV6Predictor(static_cast<V6Predictor>(predictor), [&](auto predictor_tag) {
@@ -4573,12 +4572,12 @@ std::pair<size_t, int32_t> decodeRings(
   grid.row.resize(n + 4, 0);
   const uint32_t highest = highestRing(grid.row);
   if (highest >= V6RingGrid::kMaxRings) {
-    throw std::runtime_error("V7: ring out of range in a spin section");
+    throw std::runtime_error("V7: ring out of range in a lidar model section");
   }
   grid.height = highest + 1;
   // a cloud has less than 2^32 points: no overflow for the ones of a chunk
   if (first_column + n > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-    throw std::runtime_error("V7: malformed rings in a spin section");
+    throw std::runtime_error("V7: malformed rings in a lidar model section");
   }
   return {field - 1u, static_cast<int32_t>(first_column)};
 }
@@ -4593,7 +4592,7 @@ std::array<size_t, 2> decodeV6SpinSection(
   decode(input, linked_field);
   if (linked_field != 0 && (linked_field <= kV6GeometryFields || linked_field > info.fields.size() ||
                             !IsAdaptiveIntType(info.fields[linked_field - 1].type))) {
-    throw std::runtime_error("V6: the distances are linked to a field that is not an integer");
+    throw std::runtime_error("V7: the lidar model distances are linked to a field that is not an integer");
   }
   // Points are stored in blocks, not field by field: a field that shares bytes would depend on the order.
   const auto overlaps_geometry = [&info](const PointField& field) {
@@ -4607,7 +4606,7 @@ std::array<size_t, 2> decodeV6SpinSection(
   if (linked_field != 0 && info.fields[linked_field - 1].offset != kDecodeButSkipStore) {
     const PointField& field = info.fields[linked_field - 1];
     if (overlaps_geometry(field)) {
-      throw std::runtime_error("V6: the distances are linked to a field that overlaps x, y, z");
+      throw std::runtime_error("V7: the lidar model distances are linked to a field that overlaps x, y, z");
     }
     field_out = points + field.offset;
     field_bytes = static_cast<size_t>(SizeOf(field.type));
@@ -4620,7 +4619,7 @@ std::array<size_t, 2> decodeV6SpinSection(
   uint8_t flags = 0;
   decode(input, flags);
   if ((flags & ~(kSpinHasParameters | kSpinPlanes | kSpinRings)) != 0) {
-    throw std::runtime_error("V6: unknown flags in a spin section");
+    throw std::runtime_error("V7: unknown flags in a lidar model section");
   }
   const bool rings = (flags & kSpinRings) != 0;
   thread_local V6RingGrid grid;
@@ -4629,33 +4628,33 @@ std::array<size_t, 2> decodeV6SpinSection(
   if (rings) {
     std::tie(ring_field, first_column) = decodeRings(info, input, grid, header.lag, n);
     if (linked_field != 0 && ring_field == size_t{linked_field} - 1) {
-      throw std::runtime_error("V7: the rings of a spin section are its distances");
+      throw std::runtime_error("V7: the rings of a lidar model section are its distances");
     }
     const PointField& field = info.fields[ring_field];
     if (field.offset != kDecodeButSkipStore &&
         (overlaps_geometry(field) || (field_out && overlap(field, info.fields[linked_field - 1])))) {
-      throw std::runtime_error("V7: the rings of a spin section overlap x, y, z or the distances");
+      throw std::runtime_error("V7: the rings of a lidar model section overlap x, y, z or the distances");
     }
   }
   if (flags & kSpinHasParameters) {
     if (!state.spin_model.empty()) {
-      throw std::runtime_error("V6: a second spin model in a cloud");
+      throw std::runtime_error("V7: a second lidar model in a cloud");
     }
     // The model takes memory for every column, which a few bytes can describe: only when the caller has room for the
     // whole cloud. Otherwise the header is not to be trusted, and the decoder would fail at a later chunk.
     const uint64_t points_left = uint64_t{info.width} * info.height - state.first_point;
     if (info.point_step == 0 || output_size / info.point_step < points_left) {
-      throw std::runtime_error("V6: output buffer too small for the cloud of the spin model");
+      throw std::runtime_error("V7: output buffer too small for the cloud of the lidar model");
     }
     state.spin_model = decodeV6SpinModel(input, info, rings);
   }
   const V6SpinModel& model = state.spin_model;
   const size_t width = model.cos.size();
   if (width == 0) {
-    throw std::runtime_error("V6: spin section without a model");
+    throw std::runtime_error("V7: lidar model section without a model");
   }
   if (divisor == 0 || divisor >= static_cast<uint64_t>(model.maxDistance())) {
-    throw std::runtime_error("V6: divisor of the spin distances out of range");
+    throw std::runtime_error("V7: divisor of the lidar model distances out of range");
   }
   // |v| up to this one: then |v * g| < maxDistance()
   const int64_t max_value = (model.maxDistance() - 1) / static_cast<int64_t>(divisor);
@@ -4667,13 +4666,13 @@ std::array<size_t, 2> decodeV6SpinSection(
     inside = low >= 0 && static_cast<size_t>(high) < width;
   }
   if (!inside) {
-    throw std::runtime_error("V6: spin section beyond the cloud");
+    throw std::runtime_error("V7: lidar model section beyond the cloud");
   }
 
   const size_t m = header.valid_bits.empty() ? n : countV6ValidPoints(header.valid_bits, n);
   const uint64_t distance_bytes = readUVarint(input);
   if (distance_bytes > input.size() || m > input.size() - distance_bytes) {
-    throw std::runtime_error("V6: geometry stream sizes exceed the chunk");
+    throw std::runtime_error("V7: lidar model stream sizes exceed the chunk");
   }
   const uint8_t* distance_ptr = input.data();
   const uint8_t* const distance_end = distance_ptr + distance_bytes;
@@ -4704,7 +4703,7 @@ std::array<size_t, 2> decodeV6SpinSection(
     ConstBufferView stream(distance_ptr, static_cast<size_t>(distance_bytes));
     distance = readV7Residuals(stream, m, (flags & kSpinPlanes) != 0);
     if (!stream.empty()) {
-      throw std::runtime_error("V6: geometry stream sizes do not match their content");
+      throw std::runtime_error("V7: lidar model stream sizes do not match their content");
     }
   }
   if (!header.valid_bits.empty()) {
@@ -4736,7 +4735,7 @@ std::array<size_t, 2> decodeV6SpinSection(
           section_end,
           {out, field_out, field_bytes, info.point_step, rings ? &info.fields[ring_field] : nullptr, points}, grid, n);
     };
-    if (model.moves()) {
+    if (model.has_motion) {
       decoded = rings ? decode_blocks(std::true_type{}, std::true_type{})
                       : decode_blocks(std::false_type{}, std::true_type{});
     } else {
@@ -4766,7 +4765,7 @@ std::array<size_t, 2> decodeV6SpinSection(
     }
     const int64_t value = distance[i];
     if (value > max_value || value < -max_value) {
-      throw std::runtime_error("V6: spin distance out of range");
+      throw std::runtime_error("V7: lidar model distance out of range");
     }
     const int64_t d = value * static_cast<int64_t>(divisor);
     const std::array<int64_t, 3> predicted =
@@ -4778,11 +4777,11 @@ std::array<size_t, 2> decodeV6SpinSection(
     } else if (*code == kV6SpinEscape) {
       for (int64_t& e : correction) {
         if (!v6ReadResidual<true>(escape, section_end, e)) {
-          throw std::runtime_error("V6: NaN marker in a spin section");
+          throw std::runtime_error("V7: NaN marker in a lidar model section");
         }
       }
     } else {
-      throw std::runtime_error("V6: malformed correction in a spin section");
+      throw std::runtime_error("V7: malformed correction in a lidar model section");
     }
     ++code;
     std::array<float, 3> xyz;

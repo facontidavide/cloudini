@@ -32,7 +32,10 @@
 
 namespace Cloudini::detail {
 
-// The model of a spinning lidar behind an organized cloud. Point (row r, column c) lies near
+// The spin model is the "lidar model" of the public API (PointcloudEncoder::setLidarModel), wire version 7.
+//
+// The model of a spinning lidar behind an organized cloud, or a cloud with a field that tells the ring of each point
+// (see V6RingGrid). Point (row r, column c) lies near
 //
 //     p(r, c) = Rz(A_c) * (O_r + d * D_r)
 //
@@ -149,11 +152,8 @@ struct V6SpinModel {
   bool empty() const {
     return rows.empty();
   }
-  bool moves() const {
-    return has_motion;
-  }
   bool hasFrame() const {  // other than that of the sensor
-    return axis != 0 || centre != std::array<int64_t, 3>{} || moves();
+    return axis != 0 || centre != std::array<int64_t, 3>{} || has_motion;
   }
   // The centre in quantization steps, for points as floats.
   std::array<float, 3> centreSteps() const {
@@ -191,7 +191,7 @@ CLOUDINI_FORCE_INLINE std::array<int64_t, 3> v6SpinPredict(
   const int64_t mx = (d * row.direction[0] + v6SpinRoundedOrigin(row.origin[0], f, scale)) >> (30 - f - scale);
   const int64_t my = (d * row.direction[1] + v6SpinRoundedOrigin(row.origin[1], f, scale)) >> (30 - f - scale);
   const int64_t mz = (d * row.direction[2] + v6SpinRoundedOrigin(row.origin[2], f, scale)) >> (30 - f - scale);
-  if (model.moves()) {
+  if (model.has_motion) {
     const V6SpinMotionColumn& m = model.motion_columns[column];
     return {
         (mx * c - my * s + mz * m.x_of_z + m.shift[0]) >> (24 + f),
@@ -503,7 +503,7 @@ constexpr int kSpinMaxResidualShift = 24;
 constexpr int kSpinMaxOriginShift = 12;  // of the zero bits that are not stored of the parameters of the rows
 constexpr int kSpinMaxDirectionShift = 20;
 
-// A model, and how its parameters are stored.
+// How the parameters of a model are stored.
 struct V6SpinStorage {
   V6SpinColumnTable columns;
   int origin_shift = 0;  // zero bits of every origin and direction

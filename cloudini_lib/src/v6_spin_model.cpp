@@ -779,7 +779,7 @@ bool fitFrame(
 }  // namespace
 
 void setV6SpinMotion(V6SpinModel& model, bool with_back) {
-  const size_t width = model.moves() ? model.cos.size() : 0;
+  const size_t width = model.has_motion ? model.cos.size() : 0;
   model.motion_columns.resize(width);
   model.motion_back.resize(with_back ? width : 0);
   for (size_t column = 0; column < width; ++column) {
@@ -1331,7 +1331,7 @@ bool RefitV6SpinColumns(const V6SpinInput& input, V6SpinModel& model, const V6Ri
   const auto add_point = [&](const uint8_t* ptr, const Row& row, size_t c) {
     float x = load(ptr + input.offset[0]) * inv[0], y = load(ptr + input.offset[1]) * inv[1];
     float z = load(ptr + input.offset[2]) * inv[2];
-    if (model.moves()) {
+    if (model.has_motion) {
       const auto m = model.motion_back[c].back({x, y, z});
       x = m[0], y = m[1], z = m[2];
     } else {
@@ -1383,7 +1383,7 @@ bool RefitV6SpinColumns(const V6SpinInput& input, V6SpinModel& model, const V6Ri
     }
     return finishColumns(columns);
   };
-  if (model.moves()) {
+  if (model.has_motion) {
     // First the motion of this cloud, from some of its points: with that of the last one the azimuths are nearly right.
     model.cos.resize(width);
     model.sin.resize(width);

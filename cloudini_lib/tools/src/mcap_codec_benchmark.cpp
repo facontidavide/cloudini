@@ -74,7 +74,7 @@
 
 namespace {
 
-enum class Mode { V4 = 0, V5 = 1, V4_VIZ = 2, V5_VIZ = 3, V6 = 4, V6_VIZ = 5, V6_SM = 6 };
+enum class Mode { V4 = 0, V5 = 1, V4_VIZ = 2, V5_VIZ = 3, V6 = 4, V6_VIZ = 5, V6_LM = 6 };
 constexpr int kModeCount = 7;
 const char* kModeNames[kModeCount] = {"V4", "V5", "V4-viz", "V5-viz", "V6", "V6-viz", "V6-lm"};
 
@@ -533,7 +533,7 @@ int main(int argc, char** argv) {
         // the others: a new encoder per message, as in 1.2.1
         std::optional<Cloudini::PointcloudEncoder> fresh_encoder;
         Cloudini::PointcloudEncoder& encoder =
-            v6_mode ? encoder_caches[topic][m].get(info, m == static_cast<int>(Mode::V6_SM) ? 2 : 0)
+            v6_mode ? encoder_caches[topic][m].get(info, m == static_cast<int>(Mode::V6_LM) ? 2 : 0)
                     : fresh_encoder.emplace(info);
         const size_t points_to_encode = pc_info.data.size() / info.point_step;
         const size_t max_encoded_size = Cloudini::MaxCompressedSize(info, points_to_encode, true);

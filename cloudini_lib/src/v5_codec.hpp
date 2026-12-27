@@ -44,8 +44,6 @@ void DecodeV5Stage1Chunk(
 // The V5 adaptive integer sections, for chunks of other layouts (V6).
 bool IsAdaptiveIntType(FieldType type);
 
-constexpr size_t kNoField = static_cast<size_t>(-1);
-
 // Codes the integer fields `field_indexes` of each chunk as V5 adaptive sections. The coding mode of each
 // field is chosen on the first chunk and kept for the next ones, as in V5, until resetModes().
 class AdaptiveIntSectionsEncoder {

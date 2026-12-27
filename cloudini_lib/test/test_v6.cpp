@@ -1962,7 +1962,7 @@ TEST(V6, SpinModelParametersOnlyWhereTheyBelong) {
   chunks.insert(chunks.begin() + std::ptrdiff_t(second_flags) + 1, parameters.begin(), parameters.end());
   second_size += uint32_t(parameters.size());
   std::memcpy(&chunks[4 + first_size], &second_size, 4);
-  EXPECT_NE(error_of(header, chunks, bytes).find("second spin model"), std::string::npos);
+  EXPECT_NE(error_of(header, chunks, bytes).find("second lidar model"), std::string::npos);
 }
 
 // Column sections count modulo 2^32: a value that passes 2^31 has the same small residual from the block coder and from
@@ -2030,7 +2030,7 @@ TEST(V6, SpinModelStateOfAStream) {
     EXPECT_EQ(state.spin_width, 1024);
     encode_next(turned(1024, 0.0f, 0.0f));
     EXPECT_EQ(state.spin_model.cos, before);
-    EXPECT_FALSE(state.spin_moves);
+    EXPECT_FALSE(state.refit_every_cloud);
   }
   {
     SCOPED_TRACE("azimuths that move, then another sensor that does not");
@@ -2039,12 +2039,12 @@ TEST(V6, SpinModelStateOfAStream) {
     for (int k = 0; k < 12; ++k) {
       encode_next(turned(1024, 0.5f * float(k), 0.0f));
     }
-    EXPECT_TRUE(state.spin_moves);
+    EXPECT_TRUE(state.refit_every_cloud);
     for (int k = 0; k < 12; ++k) {
       encode_next(turned(1024, 0.0f, 0.2f));
     }
     EXPECT_FALSE(state.spin_model.empty());
-    EXPECT_FALSE(state.spin_moves);
+    EXPECT_FALSE(state.refit_every_cloud);
   }
   {
     SCOPED_TRACE("more noise twice: the azimuths alone are fitted at most once for each model");
@@ -3790,11 +3790,6 @@ TEST(V6, IntegerSectionsMatchV5ByteForByte) {
   }
 }
 
-// Corrupted payloads (byte flips, bursts of 0xFF / 0x80, long varints, truncation) of real V4, V5 and V6
-// messages: the decoder either throws or decodes, and never reads or writes out of bounds nor hits
-// undefined behaviour (run under ASan/UBSan). With and without the SIMD block decoders, the outcome is the
-// same: both throw, or both write the same bytes. The first payload of each message is not mutated.
-// CLOUDINI_FUZZ_ITERATIONS raises the iteration count.
 // The prediction of version 7 is a part of the format: a model with everything (azimuths from a table, places of the
 // rings, a frame, and a motion or not) gives these numbers, computed once. They must never change.
 TEST(V6, SpinPredictionIsFrozen) {
@@ -4013,6 +4008,11 @@ TEST(V6, SpinModelMessagesAreFrozen) {
   }
 }
 
+// Corrupted payloads (byte flips, bursts of 0xFF / 0x80, long varints, truncation) of real V4, V5 and V6
+// messages: the decoder either throws or decodes, and never reads or writes out of bounds nor hits
+// undefined behaviour (run under ASan/UBSan). With and without the SIMD block decoders, the outcome is the
+// same: both throw, or both write the same bytes. The first payload of each message is not mutated.
+// CLOUDINI_FUZZ_ITERATIONS raises the iteration count.
 TEST(V6, MutatedPayloadsNeverCrash) {
   size_t iterations = 150;
   if (const char* env = std::getenv("CLOUDINI_FUZZ_ITERATIONS")) {

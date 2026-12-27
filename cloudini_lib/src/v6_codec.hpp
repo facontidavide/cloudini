@@ -25,6 +25,7 @@
 
 #include "cloudini_lib/cloudini.hpp"
 #include "cloudini_lib/field_decoder.hpp"
+#include "codec_common.hpp"
 #include "v6_spin_model.hpp"
 
 namespace Cloudini::detail {
@@ -53,7 +54,7 @@ struct V6EncoderState {
     uint8_t planes = kNotProbed;
     uint8_t spin_planes = kNotProbed;
   };
-  // How a field is coded in a section of its own (version 7, see V7ColumnCoding), when that is smaller.
+  // How a field is coded in a section of its own (version 7, see the kColumn* constants), when that is smaller.
   struct ColumnChoice {
     bool used = false;
     uint8_t coding = 0;
@@ -71,11 +72,11 @@ struct V6EncoderState {
   // The spin model is kept as long as it describes the clouds as well as the one it was fitted to; it is empty
   // when the standard predictors are better.
   V6SpinModel spin_model;
-  std::vector<uint8_t> spin_parameters;         // the model as it is stored
-  V6SpinStorage spin_storage;                   // and how
-  size_t spin_field = static_cast<size_t>(-1);  // the integer field that has its distances, if any
-  int32_t spin_divisor = 1;                     // of all its distances
-  size_t spin_width = 0;                        // the cloud size it was fitted (or tried) for
+  std::vector<uint8_t> spin_parameters;  // the model as it is stored
+  V6SpinStorage spin_storage;            // and how
+  size_t spin_field = kNoField;          // the integer field that has its distances, if any
+  int32_t spin_divisor = 1;              // of all its distances
+  size_t spin_width = 0;                 // the cloud size it was fitted (or tried) for
   size_t spin_height = 0;
   bool spin_rings = false;  // rows and columns come from the ring field
   // The predictor of the distances of each chunk of that size, kNotProbed for the chunks that do not use the
@@ -84,7 +85,8 @@ struct V6EncoderState {
   size_t spin_points = 0;                // points of the last cloud coded with it
   size_t spin_misses = 0;                // and those that were not where it predicted
   std::optional<double> spin_fit_share;  // share of misses of the cloud it was fitted to
-  bool spin_moves = false;  // the azimuths of its columns differ from cloud to cloud: they are fitted to each one
+  bool refit_every_cloud =
+      false;  // the azimuths of its columns differ from cloud to cloud: they are fitted to each one
   // Fitting the azimuths alone did not help: not again until there is another model, or this one lasts for some clouds.
   bool spin_refit_failed = false;
   // A model that is stale, or for another size, is fitted again after `spin_fit_wait` clouds that ask for it:
