@@ -318,7 +318,14 @@ void McapConverter::encodePointClouds(
       auto& viz_state = viz_states[msg.channel->id];
       viz_state.encoding_version = encoding_version_;
       viz_state.refine_resolutions = refine_resolutions_;
+      viz_state.lidar_model = lidar_model_ ? 2 : 0;
+      const bool dropped_before = viz_state.drop_points;
       cloudini_ros::applyVizLossyPreprocessing(pc_info, &viz_state);
+      if (viz_state.drop_points != dropped_before) {
+        // another kind of cloud from here on: the encoder would keep what it chose for the other kind until its
+        // next probe
+        encoders.erase(msg.channel->id);
+      }
     }
 
     auto encoding_info = cloudini_ros::toEncodingInfo(pc_info);

@@ -336,7 +336,8 @@ void appendKeptPoints(
 }
 
 // Encoded size of a small cloud (ZSTD is the usual stage 2, of the encoder or of the MCAP file).
-size_t encodedSize(Cloudini::EncodingInfo info, const std::vector<uint8_t>& points, size_t width, size_t height) {
+size_t encodedSize(
+    Cloudini::EncodingInfo info, const std::vector<uint8_t>& points, size_t width, size_t height, int lidar_model) {
   if (points.empty()) {
     return 0;
   }
@@ -344,7 +345,12 @@ size_t encodedSize(Cloudini::EncodingInfo info, const std::vector<uint8_t>& poin
   info.height = static_cast<uint32_t>(height);
   info.use_threads = false;
   std::vector<uint8_t> encoded;
-  Cloudini::PointcloudEncoder(info).encode(Cloudini::ConstBufferView(points.data(), points.size()), encoded);
+  Cloudini::PointcloudEncoder encoder(info);
+  encoder.setLidarModel(lidar_model);
+  // With the model the first cloud of an encoder is not typical (the model is still being fitted): take the second
+  for (int pass = 0; pass < (lidar_model != 0 ? 2 : 1); ++pass) {
+    encoder.encode(Cloudini::ConstBufferView(points.data(), points.size()), encoded);
+  }
   return encoded.size();
 }
 
@@ -357,7 +363,7 @@ size_t encodedSize(Cloudini::EncodingInfo info, const std::vector<uint8_t>& poin
 // `width` is the row width of an organized cloud, 1 otherwise.
 bool dropPaysOnSample(
     const Cloudini::EncodingInfo& info, const uint8_t* points, const std::vector<uint8_t>& keep, size_t width,
-    bool refine_resolutions) {
+    bool refine_resolutions, int lidar_model) {
   const size_t point_step = info.point_step;
   const size_t rows = keep.size() / width;
   using Range = std::pair<size_t, size_t>;  // first point, number of points
@@ -380,15 +386,17 @@ bool dropPaysOnSample(
       Cloudini::RefineResolutionsToData(sample_info, Cloudini::ConstBufferView(all.data(), all.size()));
     }
     const size_t all_points = all.size() / point_step;
-    const size_t all_size = sample_width > 1 ? encodedSize(sample_info, all, sample_width, all_points / sample_width)
-                                             : encodedSize(sample_info, all, all_points, 1);
-    const size_t kept_size = encodedSize(sample_info, kept, kept.size() / point_step, 1);
+    const size_t all_size = sample_width > 1
+                                ? encodedSize(sample_info, all, sample_width, all_points / sample_width, lidar_model)
+                                : encodedSize(sample_info, all, all_points, 1, lidar_model);
+    const size_t kept_size = encodedSize(sample_info, kept, kept.size() / point_step, 1, lidar_model);
     return static_cast<int64_t>(kept_size) - static_cast<int64_t>(all_size);
   };
 
   const bool organized = width > 1;
   const size_t head = organized ? 0 : kVizHeadPoints;
-  if (keep.size() <= head + kVizSamplePoints) {
+  // The lidar model is fitted to the grid of the whole cloud, which blocks or tiles of it do not have.
+  if (lidar_model != 0 || keep.size() <= head + kVizSamplePoints) {
     return sizeChange({{0, keep.size()}}, width) < 0;
   }
 
@@ -551,7 +559,8 @@ void applyVizLossyPreprocessing(RosPointCloud2& pc_info, VizPreprocessingState* 
       Cloudini::EncodingInfo info = toEncodingInfo(pc_info);
       info.version = stream.encoding_version;
       stream.drop_points = dropPaysOnSample(
-          info, cloud_data.data(), keep, pc_info.height > 1 ? pc_info.width : 1, stream.refine_resolutions);
+          info, cloud_data.data(), keep, pc_info.height > 1 ? pc_info.width : 1, stream.refine_resolutions,
+          stream.lidar_model);
     }
     ++stream.clouds;
     if (!stream.drop_points) {
