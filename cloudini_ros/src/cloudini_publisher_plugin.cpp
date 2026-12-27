@@ -34,12 +34,12 @@ bool validResolution(double resolution) {
 }
 
 bool validVersion(int64_t version) {
-  return version >= Cloudini::kMinEncodingVersion && version <= Cloudini::kMaxEncodingVersion;
+  return version >= Cloudini::kMinEncodingVersion && version <= Cloudini::kEncodingVersion;
 }
 
 std::string versionError() {
   return "cloudini_encoding_version must be " + std::to_string(Cloudini::kMinEncodingVersion) + " to " +
-         std::to_string(Cloudini::kMaxEncodingVersion);
+         std::to_string(Cloudini::kEncodingVersion);
 }
 }  // namespace
 

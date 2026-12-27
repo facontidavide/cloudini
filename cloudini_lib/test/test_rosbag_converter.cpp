@@ -200,6 +200,24 @@ TEST_F(RosbagConverter, SplitBagBothWays) {
   }
 }
 
+// The option reaches the encoder, and the clouds decode to the same points. It has no meaning for older versions.
+TEST_F(RosbagConverter, LidarModel) {
+  writeBag({"bag_0.mcap"});
+  ASSERT_TRUE(convert("-c -f " + path("bag/bag_0.mcap") + " -o " + path("plain/a.mcap"))) << readFile(dir_ / "log.txt");
+  ASSERT_TRUE(convert("-c --lidar-model -f " + path("bag/bag_0.mcap") + " -o " + path("model/a.mcap")))
+      << readFile(dir_ / "log.txt");
+  EXPECT_NE(readMcap(dir_ / "plain/a.mcap")[0].data.find("CLOUDINI_V06"), std::string::npos);
+  EXPECT_NE(readMcap(dir_ / "model/a.mcap")[0].data.find("CLOUDINI_V07"), std::string::npos);
+  for (const std::string name : {"plain", "model"}) {
+    ASSERT_TRUE(convert("-d -f " + path(name + "/a.mcap") + " -o " + path(name + "_back/a.mcap")))
+        << readFile(dir_ / "log.txt");
+  }
+  EXPECT_EQ(readMcap(dir_ / "model_back/a.mcap")[0].data, readMcap(dir_ / "plain_back/a.mcap")[0].data);
+
+  EXPECT_FALSE(convert("-c -y --lidar-model --encoding-version 5 -f " + path("bag")));
+  EXPECT_FALSE(convert("-d -y --lidar-model -f " + path("model/a.mcap")));
+}
+
 TEST_F(RosbagConverter, BagWithOneFile) {
   writeBag({"bag_0.mcap"});
   ASSERT_TRUE(convert("-c -f " + path("bag")));

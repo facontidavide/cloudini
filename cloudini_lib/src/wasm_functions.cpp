@@ -22,6 +22,16 @@
 #include "cloudini_lib/ros_message_definitions.hpp"
 #include "cloudini_lib/ros_msg_utils.hpp"
 
+static int lidar_model_level = 0;  // of the encoding functions, see cldn_SetLidarModel
+
+uint32_t cldn_SetLidarModel(uint32_t level) {
+  if (level > 2) {
+    return 0;
+  }
+  lidar_model_level = static_cast<int>(level);
+  return 1;
+}
+
 uint32_t cldn_GetHeaderAsYAML(uintptr_t encoded_data_ptr, uint32_t encoded_data_size, uintptr_t output_yaml_ptr) {
   try {
     const uint8_t* encoded_data = reinterpret_cast<const uint8_t*>(encoded_data_ptr);
@@ -79,6 +89,7 @@ uint32_t cldn_ComputeCompressedSize(uintptr_t dds_msg_ptr, uint32_t dds_msg_size
     // Don't use static - it causes memory leaks in WASM
     std::vector<uint8_t> compressed_cloud;
     Cloudini::PointcloudEncoder pc_encoder(encoding_info);
+    pc_encoder.setLidarModel(lidar_model_level);
 
     // Verify data size matches expected size
     const size_t expected_size = pc_info.width * pc_info.height * pc_info.point_step;
@@ -223,6 +234,7 @@ uint32_t cldn_EncodePointcloudMessage(
     }
     Cloudini::RefineResolutionsToData(encoding_info, pc_info.data);
     Cloudini::PointcloudEncoder pc_encoder(encoding_info);
+    pc_encoder.setLidarModel(lidar_model_level);
     const size_t points_count = pc_info.data.size() / encoding_info.point_step;
     const size_t max_size = Cloudini::MaxCompressedSize(encoding_info, points_count, true);
 
@@ -266,6 +278,7 @@ uint32_t cldn_EncodePointcloudData(
     // like every other encode path: coarsen the resolutions to the grid the data lies on (lossless at r/2)
     Cloudini::RefineResolutionsToData(encoding_info, pc_data_view);
     Cloudini::PointcloudEncoder pc_encoder(encoding_info);
+    pc_encoder.setLidarModel(lidar_model_level);
     std::vector<uint8_t> compressed_output;
     const auto compressed_size = pc_encoder.encode(pc_data_view, compressed_output);
 

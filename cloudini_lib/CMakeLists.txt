@@ -120,6 +120,7 @@ SET(CLOUDINI_SRC
   src/v4_codec.cpp
   src/v5_codec.cpp
   src/v6_codec.cpp
+  src/v6_spin_model.cpp
   src/varint_block.cpp
 )
 
@@ -147,7 +148,8 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   # (the default of ROS/colcon builds) or of distribution packages:
   target_compile_options(cloudini_lib PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O3>)
   # No fused multiply-add, the default of GCC on every target that has it (64-bit ARM, x86 with -march=native):
-  # RefineResolutionsToData would round differently and could choose other resolutions.
+  # RefineResolutionsToData would round differently and could choose other resolutions, and the encoder of the
+  # lidar model other distances: the bytes would depend on the platform.
   target_compile_options(cloudini_lib PRIVATE -ffp-contract=off)
 endif()
 
@@ -240,6 +242,7 @@ else()
       "_cldn_ConvertCompressedMsgToPointCloud2Msg"
       "_cldn_EncodePointcloudData"
       "_cldn_EncodePointcloudMessage"
+      "_cldn_SetLidarModel"
     )
   set(QUOTED_FUNCTIONS "")
   FOREACH(Item IN LISTS CLD_EXPORTED_FUNCTIONS)

@@ -199,6 +199,14 @@ void convertPointCloud2ToCompressedCloud(
     const RosPointCloud2& pc_info, const Cloudini::EncodingInfo& requested_info,
     std::vector<uint8_t>& compressed_dds_msg, Cloudini::PointcloudEncoderCache* encoder_cache,
     bool refine_resolutions) {
+  convertPointCloud2ToCompressedCloud(
+      pc_info, requested_info, compressed_dds_msg, encoder_cache, refine_resolutions, /*lidar_model=*/0);
+}
+
+void convertPointCloud2ToCompressedCloud(
+    const RosPointCloud2& pc_info, const Cloudini::EncodingInfo& requested_info,
+    std::vector<uint8_t>& compressed_dds_msg, Cloudini::PointcloudEncoderCache* encoder_cache, bool refine_resolutions,
+    int lidar_model) {
   compressed_dds_msg.clear();
   nanocdr::Encoder cdr_encoder(pc_info.cdr_header, compressed_dds_msg);
   writePointCloudHeader(cdr_encoder, pc_info);
@@ -247,9 +255,9 @@ void convertPointCloud2ToCompressedCloud(
 
   Cloudini::BufferView compressed_data_view(
       compressed_dds_msg.data() + prev_size, compressed_dds_msg.size() - prev_size);
-  std::optional<Cloudini::PointcloudEncoder> local_encoder;
+  Cloudini::PointcloudEncoderCache local_encoder;
   Cloudini::PointcloudEncoder& cloud_encoder =
-      encoder_cache ? encoder_cache->get(encoding_info) : local_encoder.emplace(encoding_info);
+      (encoder_cache ? *encoder_cache : local_encoder).get(encoding_info, lidar_model);
   const size_t compressed_size = cloud_encoder.encode(cloud_data, compressed_data_view, true);
 
   // we can finally write the actual size of the compressed data

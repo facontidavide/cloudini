@@ -154,6 +154,7 @@ payload = encoder.encode(points, resolution=0.001, field_resolutions={'intensity
 open("lidar.cldn", "wb").write(payload)
 
 # A 2D array is an organized cloud (height, width). version=5 writes for readers on 1.3.1 or earlier.
+# lidar_model=1 (or 2, with a `range` field) makes clouds of spinning lidars smaller, for readers newer than 1.5.1.
 decoded, header = encoder.decode_data(payload)  # CloudiniEncoder is a CloudiniDecoder too
 ```
 

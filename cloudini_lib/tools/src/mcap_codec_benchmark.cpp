@@ -21,6 +21,7 @@
 //                  palette indexes, and RLE.
 //   * V6         — V5 integer sections; x, y, z as residual streams against a
 //                  per-chunk predictor, validity mask for no-return points.
+//   * V6-lm      — V6 with the lidar model, for spinning lidars (PointcloudEncoder::setLidarModel, level 2).
 //   * V4/V5/V6 + viz — same codec, with `applyVizLossyPreprocessing` run per
 //                  message before encoding: drop NaN points and voxel-dedupe
 //                  at the xyz resolution (if that makes the encoded cloud
@@ -73,9 +74,9 @@
 
 namespace {
 
-enum class Mode { V4 = 0, V5 = 1, V4_VIZ = 2, V5_VIZ = 3, V6 = 4, V6_VIZ = 5 };
-constexpr int kModeCount = 6;
-const char* kModeNames[kModeCount] = {"V4", "V5", "V4-viz", "V5-viz", "V6", "V6-viz"};
+enum class Mode { V4 = 0, V5 = 1, V4_VIZ = 2, V5_VIZ = 3, V6 = 4, V6_VIZ = 5, V6_SM = 6 };
+constexpr int kModeCount = 7;
+const char* kModeNames[kModeCount] = {"V4", "V5", "V4-viz", "V5-viz", "V6", "V6-viz", "V6-lm"};
 
 uint8_t modeVersion(Mode mode) {
   switch (mode) {
@@ -256,7 +257,7 @@ void explainOneMessage(
 int main(int argc, char** argv) {
   cxxopts::Options options(
       "mcap_codec_benchmark",
-      "Compare V4/V5/V6 and V4-viz/V5-viz/V6-viz lossy PointCloud2 compression in an MCAP file.\n"
+      "Compare V4/V5/V6, V4-viz/V5-viz/V6-viz and V6-lm (lidar model) lossy PointCloud2 compression in an MCAP file.\n"
       "Streams the file message-by-message; safe on bags larger than RAM.");
   options.add_options()                                                                            //
       ("h,help", "Print usage")                                                                    //
@@ -274,9 +275,10 @@ int main(int argc, char** argv) {
        cxxopts::value<std::string>())                                              //
       ("zstd", "Use Cloudini ZSTD chunk compression and report compressed sizes")  //
       ("no-refine",
-       "V6 variants: do not refine the resolutions to the data (RefineResolutionsToData, on by default)")     //
-      ("mode", "Profile only one mode: V4, V5, V6, V4-viz, V5-viz or V6-viz", cxxopts::value<std::string>())  //
-      ("encode-only", "Skip decode timing; useful with --mode for perf profiling")                            //
+       "V6 variants: do not refine the resolutions to the data (RefineResolutionsToData, on by default)")  //
+      ("mode", "Profile only one mode: V4, V5, V6, V4-viz, V5-viz, V6-viz or V6-lm",
+       cxxopts::value<std::string>())                                               //
+      ("encode-only", "Skip decode timing; useful with --mode for perf profiling")  //
       ("decode-replay",
        "Store encoded pointclouds, then time decode after all MCAP messages are read/encoded")  //
       ("decode-repeat", "Repeat decode replay N times (only with --decode-replay)",             //
@@ -326,7 +328,7 @@ int main(int argc, char** argv) {
     only_mode = modeIndexFromName(parse_result["mode"].as<std::string>());
     if (only_mode < 0) {
       std::cerr << "Error: unknown mode '" << parse_result["mode"].as<std::string>()
-                << "'. Expected one of: V4, V5, V6, V4-viz, V5-viz, V6-viz\n";
+                << "'. Expected one of: V4, V5, V6, V4-viz, V5-viz, V6-viz, V6-lm\n";
       return 1;
     }
   }
@@ -531,7 +533,8 @@ int main(int argc, char** argv) {
         // the others: a new encoder per message, as in 1.2.1
         std::optional<Cloudini::PointcloudEncoder> fresh_encoder;
         Cloudini::PointcloudEncoder& encoder =
-            v6_mode ? encoder_caches[topic][m].get(info) : fresh_encoder.emplace(info);
+            v6_mode ? encoder_caches[topic][m].get(info, m == static_cast<int>(Mode::V6_SM) ? 2 : 0)
+                    : fresh_encoder.emplace(info);
         const size_t points_to_encode = pc_info.data.size() / info.point_step;
         const size_t max_encoded_size = Cloudini::MaxCompressedSize(info, points_to_encode, true);
         if (enc_buf[m].size() < max_encoded_size) {

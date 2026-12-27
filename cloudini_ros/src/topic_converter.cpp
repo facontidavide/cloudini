@@ -136,10 +136,10 @@ CloudiniPointcloudConverter::CloudiniPointcloudConverter(const rclcpp::NodeOptio
     throw std::runtime_error("Invalid resolution");
   }
   const int64_t encoding_version = this->get_parameter("encoding_version").as_int();
-  if (encoding_version < Cloudini::kMinEncodingVersion || encoding_version > Cloudini::kMaxEncodingVersion) {
+  if (encoding_version < Cloudini::kMinEncodingVersion || encoding_version > Cloudini::kEncodingVersion) {
     RCLCPP_ERROR(
         this->get_logger(), "encoding_version must be %d to %d (got %ld)", Cloudini::kMinEncodingVersion,
-        Cloudini::kMaxEncodingVersion, static_cast<long>(encoding_version));
+        Cloudini::kEncodingVersion, static_cast<long>(encoding_version));
     throw std::runtime_error("Unsupported encoding_version");
   }
   encoding_version_ = static_cast<uint8_t>(encoding_version);
@@ -185,7 +185,8 @@ void CloudiniPointcloudConverter::adaptToPublishers() {
   const bool transient_local = qos.durability() == rclcpp::DurabilityPolicy::TransientLocal;
   RCLCPP_INFO(
       this->get_logger(), "Subscribing to topic '%s' of type '%s' (%s, %s)", input_topic_.c_str(),
-      input_topic_type_.c_str(), reliable ? "RELIABLE" : "BEST_EFFORT", transient_local ? "TRANSIENT_LOCAL" : "VOLATILE");
+      input_topic_type_.c_str(), reliable ? "RELIABLE" : "BEST_EFFORT",
+      transient_local ? "TRANSIENT_LOCAL" : "VOLATILE");
   // The publisher exists before the first message arrives. Its QoS stays, so that the subscribers of the
   // output keep matching.
   if (!point_cloud_publisher_) {

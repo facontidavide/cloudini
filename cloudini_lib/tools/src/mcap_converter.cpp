@@ -245,10 +245,10 @@ mcap::Compression toMcapCompression(Cloudini::CompressionOption compression) {
 }
 //------------------------------------------------------
 void McapConverter::setEncodingVersion(int version) {
-  if (version < Cloudini::kMinEncodingVersion || version > Cloudini::kMaxEncodingVersion) {
+  if (version < Cloudini::kMinEncodingVersion || version > Cloudini::kEncodingVersion) {
     throw std::runtime_error(
         "Unsupported encoding version " + std::to_string(version) + " (" +
-        std::to_string(Cloudini::kMinEncodingVersion) + " to " + std::to_string(Cloudini::kMaxEncodingVersion) + ")");
+        std::to_string(Cloudini::kMinEncodingVersion) + " to " + std::to_string(Cloudini::kEncodingVersion) + ")");
   }
   encoding_version_ = static_cast<uint8_t>(version);
 }
@@ -329,7 +329,8 @@ void McapConverter::encodePointClouds(
     }
 
     cloudini_ros::convertPointCloud2ToCompressedCloud(
-        pc_info, encoding_info, compressed_dds_msg, &encoders[msg.channel->id], refine_resolutions_);
+        pc_info, encoding_info, compressed_dds_msg, &encoders[msg.channel->id], refine_resolutions_,
+        lidar_model_ ? 2 : 0);
 
     // copy pointers to compressed_dds_msg
     new_msg.data = reinterpret_cast<const std::byte*>(compressed_dds_msg.data());

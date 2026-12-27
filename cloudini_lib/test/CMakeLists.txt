@@ -48,10 +48,11 @@ target_link_libraries(test_cloudini cloudini_lib)
 # The WebAssembly exports, built natively: test/wasm_shim stands in for emscripten.h
 target_sources(test_cloudini PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/wasm_functions.cpp)
 target_include_directories(test_cloudini BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/wasm_shim)
-# varint_block.hpp needs the SIMD settings that the library is built with (private to it). Only this source:
-# test_intrinsics.cpp tests the public header without them.
-set_source_files_properties(test_varint_block.cpp PROPERTIES
-  COMPILE_OPTIONS "${CLOUDINI_SIMD_OPTIONS}"
+# varint_block.hpp, byte_planes.hpp and v6_spin_model.hpp need the settings that the library is built with (private to
+# it): their inline functions must be the same in both. Only these sources: test_intrinsics.cpp tests the public header
+# without them.
+set_source_files_properties(test_v6.cpp test_varint_block.cpp PROPERTIES
+  COMPILE_OPTIONS "${CLOUDINI_SIMD_OPTIONS};$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>"
   COMPILE_DEFINITIONS "${CLOUDINI_SIMD_DEFINITIONS}"
   INCLUDE_DIRECTORIES "${CLOUDINI_SIMD_INCLUDE_DIR}")
 # the internal headers, for the switches that only tests use

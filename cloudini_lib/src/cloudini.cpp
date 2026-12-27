@@ -783,6 +783,7 @@ PointcloudEncoder::PointcloudEncoder(const EncodingInfo& info) : info_(info) {
         "PointcloudEncoder: unsupported encoding version " + std::to_string(info_.version) + " (valid: 2 to " +
         std::to_string(kMaxEncodingVersion) + ")");
   }
+  info_.version = std::min<uint8_t>(info_.version, 6);  // 7 only with the lidar model: see setLidarModel
   // The field encoders read SizeOf(type) bytes at field.offset inside every point:
   // a field that does not fit in point_step would read past the end of the cloud.
   for (const auto& field : info_.fields) {
@@ -811,20 +812,44 @@ void PointcloudEncoder::setCloudSize(uint32_t width, uint32_t height) {
   EncodeHeader(info_, header_);
 }
 
+void PointcloudEncoder::setLidarModel(int level) {
+  if (level < 0 || level > 2) {
+    throw std::runtime_error("PointcloudEncoder: the lidar model level must be 0, 1 or 2");
+  }
+  if (level == (v6_state_ ? v6_state_->lidar_model : 0)) {
+    return;
+  }
+  if (info_.version < 6) {
+    throw std::runtime_error("PointcloudEncoder: the lidar model needs encoding version 6");
+  }
+  v6_state_ = std::make_unique<detail::V6EncoderState>();
+  v6_state_->lidar_model = level;
+  info_.version = level > 0 ? 7 : 6;  // older decoders then report the version, not a malformed cloud
+  header_.clear();
+  EncodeHeader(info_, header_);
+}
+
 PointcloudEncoder& PointcloudEncoderCache::get(const EncodingInfo& info) {
+  return get(info, 0);
+}
+
+PointcloudEncoder& PointcloudEncoderCache::get(const EncodingInfo& info, int lidar_model) {
   if (encoder_) {
     const EncodingInfo& current = encoder_->getEncodingInfo();
     EncodingInfo resized = info;
     resized.width = current.width;
     resized.height = current.height;
-    // operator== compares fields, sizes and options, not the version, the configuration or the threading
-    if (resized == current && info.version == current.version && info.encoding_config == current.encoding_config &&
-        info.use_threads == current.use_threads) {
+    // operator== compares fields, sizes and options, not the version, the configuration or the threading.
+    // Version 7 is 6 with the lidar model, which is set below.
+    if (resized == current && std::min<int>(info.version, 6) == std::min<int>(current.version, 6) &&
+        info.encoding_config == current.encoding_config && info.use_threads == current.use_threads) {
       encoder_->setCloudSize(info.width, info.height);
+      encoder_->setLidarModel(lidar_model);
       return *encoder_;
     }
   }
   encoder_ = std::make_unique<PointcloudEncoder>(info);
+  encoder_->setLidarModel(lidar_model);
   return *encoder_;
 }
 
@@ -1074,6 +1099,7 @@ void PointcloudDecoder::decode(const EncodingInfo& info, ConstBufferView compres
 void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView compressed_data, BufferView output) {
   // read the header
   updateDecoders(info);
+  detail::V6DecoderState v6_state;  // from chunk to chunk of this cloud
 
   // check if the first bytes are the magic header. if they are, skip them
   if (compressed_data.size() >= static_cast<size_t>(kMagicHeaderLength) &&
@@ -1094,7 +1120,7 @@ void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView com
       }
       ConstBufferView chunk_view(compressed_data.data(), chunk_size);
       const size_t points_in_chunk = std::min(points_remaining, detail::kPointsPerChunk);
-      decodeChunk(info, chunk_view, output, points_in_chunk);
+      decodeChunk(info, v6_state, chunk_view, output, points_in_chunk);
       compressed_data.trim_front(chunk_size);
       points_remaining -= points_in_chunk;
     }
@@ -1102,12 +1128,13 @@ void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView com
       throw std::runtime_error("Encoded data ended before all declared points were decoded");
     }
   } else {
-    decodeChunk(info, compressed_data, output, /*expected_points=*/0);
+    decodeChunk(info, v6_state, compressed_data, output, /*expected_points=*/0);
   }
 }
 
 void PointcloudDecoder::decodeChunk(
-    const EncodingInfo& info, ConstBufferView chunk_data, BufferView& output_buffer, size_t expected_points) {
+    const EncodingInfo& info, detail::V6DecoderState& v6_state, ConstBufferView chunk_data, BufferView& output_buffer,
+    size_t expected_points) {
   const size_t points_in_chunk =
       expected_points != 0 ? expected_points : static_cast<size_t>(info.width) * static_cast<size_t>(info.height);
   const size_t max_decompressed_size =
@@ -1119,7 +1146,7 @@ void PointcloudDecoder::decodeChunk(
       detail::DecompressChunk(info.compression_opt, chunk_data, decompressed_buffer_, max_decompressed_size);
 
   if (detail::UsesV6Codec(info)) {
-    detail::DecodeV6Stage1Chunk(info, decoders_, encoded_view, output_buffer, expected_points);
+    detail::DecodeV6Stage1Chunk(info, decoders_, v6_state, encoded_view, output_buffer, expected_points);
   } else if (detail::UsesV5Codec(info)) {
     detail::DecodeV5Stage1Chunk(info, decoders_, encoded_view, output_buffer, expected_points);
   } else {

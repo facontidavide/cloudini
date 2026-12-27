@@ -208,7 +208,11 @@ int main(int argc, char** argv) {
       ("no-refine",
        "Do not refine the resolutions to the data of each cloud (compression only). By default a float field "
        "whose values lie on a coarser grid, e.g. an integer-valued intensity, is stored at that coarser "
-       "resolution: smaller and faster, with the same error bound.");
+       "resolution: smaller and faster, with the same error bound.")  //
+      ("lidar-model",
+       "Code the clouds of spinning lidars, organized or with a field 'ring', with a model of the lidar, "
+       "fitted to the clouds (compression only): smaller, with the same decoded clouds, for readers newer than "
+       "cloudini 1.5.1. Off by default.");
 
   cxxopts::ParseResult parse_result;
   try {
@@ -393,6 +397,11 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  if (parse_result.count("lidar-model") && (decode || parse_result["encoding-version"].as<int>() < 6)) {
+    std::cerr << "The option --lidar-model is used only for compression, with encoding version 6" << std::endl;
+    return 1;
+  }
+
   // if a file exists already, ask the user to confirm overwriting
   bool overwrite = false;
   for (const auto& [mcap_file, output_filename] : files) {
@@ -492,6 +501,7 @@ int main(int argc, char** argv) {
         }
         converter.setEncodingVersion(parse_result["encoding-version"].as<int>());
         converter.setRefineResolutions(parse_result.count("no-refine") == 0);
+        converter.setLidarModel(parse_result.count("lidar-model") > 0);
       }
 
       // The options are valid: the output can change

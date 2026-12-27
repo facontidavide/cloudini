@@ -204,6 +204,12 @@ void convertPointCloud2ToCompressedCloud(
     std::vector<uint8_t>& compressed_dds_msg, Cloudini::PointcloudEncoderCache* encoder_cache = nullptr,
     bool refine_resolutions = true);
 
+// The same with PointcloudEncoder::setLidarModel(lidar_model): 0 (off), 1 or 2.
+void convertPointCloud2ToCompressedCloud(
+    const RosPointCloud2& pc_info, const Cloudini::EncodingInfo& encoding_info,
+    std::vector<uint8_t>& compressed_dds_msg, Cloudini::PointcloudEncoderCache* encoder_cache, bool refine_resolutions,
+    int lidar_model);
+
 // Assumining that pc_info contains compressed data, decompress it directly into raw_dds_msg
 void convertCompressedCloudToPointCloud2(const RosPointCloud2& pc_info, std::vector<uint8_t>& pc2_dds_msg);
 

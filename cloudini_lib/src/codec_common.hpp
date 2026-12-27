@@ -98,6 +98,9 @@ constexpr size_t kThreadScratchBytes = size_t{8} << 20;
 // Test only: false makes the decoders skip their SIMD block paths, so that a test can compare them with the
 // value-by-value ones. Change it only while no decode runs.
 extern bool g_block_decoders;
+// Likewise for the encoder of the spin model, which writes the same bytes either way.
+extern bool g_block_encoders;
+
 ConstBufferView DecompressChunk(
     CompressionOption compression, ConstBufferView chunk_data, std::vector<uint8_t>& large_buffer,
     size_t max_decompressed_size);

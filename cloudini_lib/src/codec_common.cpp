@@ -28,6 +28,7 @@
 namespace Cloudini::detail {
 
 bool g_block_decoders = true;
+bool g_block_encoders = true;
 
 namespace {
 

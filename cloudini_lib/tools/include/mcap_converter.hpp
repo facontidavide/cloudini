@@ -62,6 +62,11 @@ class McapConverter {
     refine_resolutions_ = refine;
   }
 
+  // Code the clouds of spinning lidars with the lidar model (PointcloudEncoder::setLidarModel(2)). Off by default.
+  void setLidarModel(bool lidar_model) {
+    lidar_model_ = lidar_model;
+  }
+
   // Wire version of the encoded clouds (default: Cloudini::kEncodingVersion, 6). Version 5 is read by
   // decoders from 1.3.1 and earlier, which cannot read version 6.
   void setEncodingVersion(int version);
@@ -107,6 +112,7 @@ class McapConverter {
   std::map<std::string, float> profile_resolutions_;
   uint8_t encoding_version_ = Cloudini::kEncodingVersion;
   bool refine_resolutions_ = true;
+  bool lidar_model_ = false;
 
   size_t processed_messages_ = 0;
   size_t total_input_bytes_ = 0;

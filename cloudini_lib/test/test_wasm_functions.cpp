@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -79,6 +80,53 @@ TEST(WasmFunctions, GetDecodedDataSizeIsTheBufferDecodeCompressedDataFills) {
   EXPECT_EQ(
       cldn_DecodeCompressedData(address(blob.data()), static_cast<uint32_t>(blob.size()), address(decoded.data())),
       size);
+}
+
+// A spinning lidar: smaller with the lidar model, the same decoded cloud, and as before when it is off again.
+TEST(WasmFunctions, LidarModelOfTheNextEncodedClouds) {
+  Cloudini::EncodingInfo info;
+  info.width = 1024;
+  info.height = 32;
+  info.point_step = 3 * sizeof(float);
+  info.compression_opt = Cloudini::CompressionOption::ZSTD;
+  std::vector<float> points;
+  uint32_t state = 1;
+  for (int i = 0; i < 1024 * 32; ++i) {
+    state = state * 1664525u + 1013904223u;
+    const double distance = 5.0 + 1e-3 * double((state >> 8) % 45000), up = 0.01 * (i / 1024 - 16);
+    const double azimuth = -6.283185307179586 * (i % 1024) / 1024.0;
+    points.push_back(float(distance * std::cos(up) * std::cos(azimuth)));
+    points.push_back(float(distance * std::cos(up) * std::sin(azimuth)));
+    points.push_back(float(distance * std::sin(up)));
+  }
+  const auto bytes = static_cast<uint32_t>(points.size() * sizeof(float));
+  const auto encode = [&](uint8_t version) {
+    info.version = version;
+    info.fields.clear();
+    for (const char* name : {"x", "y", "z"}) {
+      info.fields.push_back({name, uint32_t(info.fields.size() * sizeof(float)), Cloudini::FieldType::FLOAT32, 0.001F});
+    }
+    std::vector<uint8_t> out(bytes);
+    out.resize(cldn_EncodePointcloudData(
+        Cloudini::EncodingInfoToYAML(info).c_str(), address(points.data()), bytes, address(out.data())));
+    return out;
+  };
+  const auto decode = [&](const std::vector<uint8_t>& blob) {
+    std::vector<uint8_t> out(bytes);
+    EXPECT_EQ(cldn_DecodeCompressedData(address(blob.data()), uint32_t(blob.size()), address(out.data())), bytes);
+    return out;
+  };
+  const auto plain = encode(6);
+  ASSERT_FALSE(plain.empty());
+  ASSERT_EQ(cldn_SetLidarModel(1), 1u);
+  const auto modelled = encode(6);
+  EXPECT_TRUE(encode(5).empty());  // not in an older version
+  EXPECT_EQ(cldn_SetLidarModel(3), 0u);
+  EXPECT_EQ(encode(6), modelled);
+  ASSERT_EQ(cldn_SetLidarModel(0), 1u);
+  EXPECT_EQ(encode(6), plain);
+  EXPECT_LT(modelled.size(), plain.size() * 8 / 10);
+  EXPECT_EQ(decode(modelled), decode(plain));
 }
 
 TEST(WasmFunctions, AHeaderThatDoesNotParseGivesZero) {
