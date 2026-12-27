@@ -22,8 +22,9 @@
 //   * V6         — V5 integer sections; x, y, z as residual streams against a
 //                  per-chunk predictor, validity mask for no-return points.
 //   * V4/V5/V6 + viz — same codec, with `applyVizLossyPreprocessing` run per
-//                  message before encoding: drop NaN points, voxel-dedupe at
-//                  the xyz resolution, quantize FLOAT64 fields to 1µs.
+//                  message before encoding: drop NaN points and voxel-dedupe
+//                  at the xyz resolution (if that makes the encoded cloud
+//                  smaller), quantize FLOAT64 fields to 1µs.
 //
 // V4, V5 and their viz variants run as in 1.2.1, without the optimizations added since: a new encoder
 // per message (constructed outside the timed region) and the given resolutions. The V6 variants use
@@ -446,6 +447,7 @@ int main(int argc, char** argv) {
   std::vector<uint8_t> dec_buf[kModeCount];
   std::vector<DecodeSample> decode_samples;
   std::map<std::string, std::array<Cloudini::PointcloudEncoderCache, kModeCount>> encoder_caches;
+  std::map<std::string, std::array<cloudini_ros::VizPreprocessingState, kModeCount>> viz_states;
 
   mcap::ReadMessageOptions reader_options;
   mcap::ProblemCallback problem = [](const mcap::Status&) {};
@@ -501,15 +503,18 @@ int main(int argc, char** argv) {
       cloudini_ros::RosPointCloud2 pc_info = pc_info_orig;
       auto info = base;
       configureMode(info, static_cast<Mode>(m), show_zstd);
+      const bool v6_mode = modeVersion(static_cast<Mode>(m)) == 6;  // the others run as in 1.2.1
 
       // Time-includes preprocessing for V4_VIZ: --viz pays both costs.
       const auto t_pre0 = Clock::now();
       if (isVizMode(static_cast<Mode>(m))) {
-        cloudini_ros::applyVizLossyPreprocessing(pc_info);
+        auto& viz_state = viz_states[topic][m];
+        viz_state.encoding_version = info.version;
+        viz_state.refine_resolutions = refine && v6_mode;
+        cloudini_ros::applyVizLossyPreprocessing(pc_info, &viz_state);
         info = cloudini_ros::toEncodingInfo(pc_info);
         configureMode(info, static_cast<Mode>(m), show_zstd);
       }
-      const bool v6_mode = modeVersion(static_cast<Mode>(m)) == 6;  // the others run as in 1.2.1
       if (refine && v6_mode) {
         Cloudini::RefineResolutionsToData(info, Cloudini::ConstBufferView(pc_info.data.data(), pc_info.data.size()));
       }
