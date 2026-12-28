@@ -555,14 +555,16 @@ void applyVizLossyPreprocessing(RosPointCloud2& pc_info, VizPreprocessingState* 
       keepAllPoints();
       return;
     }
-    if (decide) {
+    // A cloud without any point to keep tells nothing about the others: the next one decides.
+    const bool undecided = decide && kept == 0;
+    if (decide && !undecided) {
       Cloudini::EncodingInfo info = toEncodingInfo(pc_info);
       info.version = stream.encoding_version;
       stream.drop_points = dropPaysOnSample(
           info, cloud_data.data(), keep, pc_info.height > 1 ? pc_info.width : 1, stream.refine_resolutions,
           stream.lidar_model);
     }
-    ++stream.clouds;
+    stream.clouds += undecided ? 0 : 1;
     if (!stream.drop_points) {
       keepAllPoints();
       return;

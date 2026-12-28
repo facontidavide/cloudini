@@ -427,6 +427,24 @@ TEST(Cloudini, VizStateReusesDecision) {
   }
 }
 
+// A cloud without any point to keep says nothing about the next ones: they are not flattened because of it.
+TEST(Cloudini, VizDoesNotDecideOnACloudWithoutPoints) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const auto points = makeFiringGrid(0.25f);
+  const auto grid = makeVizCloud(points, 1000);
+  const auto empty = makeVizCloud(std::vector<VizTestPoint>(points.size(), {nan, nan, nan, 0, 0}), 1000);
+  cloudini_ros::VizPreprocessingState state;
+  for (int i = 0; i < 40; ++i) {
+    const bool no_points = i < 2 || i == 18;  // on the first decision, and on the second one
+    auto cloud = no_points ? empty : grid;
+    cloudini_ros::applyVizLossyPreprocessing(cloud, &state);
+    if (!no_points) {
+      ASSERT_EQ(cloud.width, grid.width) << i;
+      ASSERT_EQ(cloud.height, grid.height) << i;
+    }
+  }
+}
+
 // PointField::count > 1: every element must be encoded, and the decoded message must have the same fields
 TEST(Cloudini, ArrayFieldsRoundTrip) {
   constexpr uint32_t kWidth = 200;
