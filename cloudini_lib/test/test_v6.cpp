@@ -2244,6 +2244,40 @@ TEST(V6, SpinModelOnRings) {
   }
 }
 
+// A ring of 8 bits has a V4 decoder, which the fields after it must not get when the spin section has the rings.
+TEST(V6, SpinModelOnRingsBeforeOtherV4Fields) {
+  struct Point {
+    float x, y, z;
+    uint8_t ring, tag;
+    double time;
+  };
+  std::mt19937 rng(101);
+  std::vector<Point> points;
+  for (const auto& p : firedScan(1100, ringsUp(32), 0, rng)) {
+    points.push_back({p.x, p.y, p.z, uint8_t(p.ring), uint8_t(rng()), 1.7e9 + 1e-6 * double(points.size())});
+  }
+  const size_t bytes = points.size() * sizeof(Point);
+  for (const FieldType ring : {FieldType::UINT8, FieldType::INT8}) {
+    for (const PointField& other :
+         {PointField{"tag", offsetof(Point, tag), FieldType::UINT8, {}},
+          PointField{"time", offsetof(Point, time), FieldType::FLOAT64, {}}}) {
+      SCOPED_TRACE(other.name);
+      const auto info = makeInfo(
+          {{"x", offsetof(Point, x), FieldType::FLOAT32, 0.001f},
+           {"y", offsetof(Point, y), FieldType::FLOAT32, 0.001f},
+           {"z", offsetof(Point, z), FieldType::FLOAT32, 0.001f},
+           {"ring", offsetof(Point, ring), ring, {}},
+           other},
+          uint32_t(points.size()), 1, sizeof(Point), 6, CompressionOption::NONE);
+      const auto encoded = encode(info, points.data(), bytes, 1);
+      const auto plain = payload(encoded);
+      ASSERT_EQ(plain[sizeof(uint32_t)], 2);
+      ASSERT_NE(findSpinSection(plain.data(), plain.size(), points.size()).rings, 0);
+      EXPECT_TRUE(decode(encoded) == decode(encode(info, points.data(), bytes)));
+    }
+  }
+}
+
 // The places of the rings, and the columns that they give: those of the firings, for each ring from some firing on.
 TEST(V6, RingPlacesAndColumns) {
   std::mt19937 rng(90);

@@ -5059,16 +5059,22 @@ void decodeV6RegularFields(
     uint8_t* points, size_t n, std::span<const uint8_t> skip_fields) {
   size_t next_decoder = 0;
   for (size_t index = kV6GeometryFields; index < info.fields.size(); ++index) {
-    if (!isV6RegularField(info, index) || (!skip_fields.empty() && skip_fields[index])) {
+    if (!isV6RegularField(info, index)) {
       continue;
     }
+    const bool skipped = !skip_fields.empty() && skip_fields[index];
     if (!isV6FloatColumn(info, index)) {
       if (next_decoder >= decoders.size()) {
         throw std::runtime_error("V6: decoders do not match the fields");
       }
-      auto& decoder = decoders[next_decoder++];
-      decoder->reset();
-      decoder->decodePoints(input, points, info.point_step, n);
+      auto& decoder = decoders[next_decoder++];  // a skipped field has one too
+      if (!skipped) {
+        decoder->reset();
+        decoder->decodePoints(input, points, info.point_step, n);
+      }
+      continue;
+    }
+    if (skipped) {
       continue;
     }
     const auto& field = info.fields[index];
