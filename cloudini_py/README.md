@@ -304,7 +304,7 @@ pip install -r requirements.txt
 RuntimeError: Failed to allocate memory
 ```
 
-The memory of the WASM module is limited to 128 MB (`MAXIMUM_MEMORY` in `cloudini_lib/CMakeLists.txt`), for the
+The memory of the WASM module is limited to 512 MB (`MAXIMUM_MEMORY` in `cloudini_lib/CMakeLists.txt`), for the
 message and the decoded cloud together. Raise the limit and build the module again, or decode with the C++ library.
 
 ### Decoding failures
