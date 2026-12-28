@@ -1311,6 +1311,7 @@ TEST(V6, MalformedColumnSectionsThrow) {
   EXPECT_EQ(decodes(2, 1, {3, 1, 21})[12], 10);
   EXPECT_THROW(decodes(0, 1, {3, 1, 21}), std::runtime_error);            // from the point 0 back
   EXPECT_THROW(decodes(2, 1, {3, 64, 21}), std::runtime_error);           // a reserved bit
+  EXPECT_THROW(decodes(2, 1, {3, 4, 21}), std::runtime_error);            // only the valid points, without a mask
   EXPECT_THROW(decodes(2, 1, {4, 0, 21}), std::runtime_error);            // not listed
   EXPECT_THROW(decodes(2, 1, {200, 0, 21}), std::runtime_error);          // no such field
   EXPECT_THROW(decodes(2, 1, {3, 0, 0}), std::runtime_error);             // a NaN marker
@@ -1318,6 +1319,34 @@ TEST(V6, MalformedColumnSectionsThrow) {
   EXPECT_THROW(decodes(2, 4, {5, 0, 21}), std::runtime_error);            // or 8
   EXPECT_THROW(decodes(2, 8, {6, 0, 21}), std::runtime_error);            // no such field
   EXPECT_THROW(decodes(2, 1, {3, 0, 21, 3, 0, 21}), std::runtime_error);  // twice
+}
+
+// The bits of the validity mask after the last point are 0 in version 7; version 6 ignores them.
+TEST(V6, ValidityBitsBeyondTheChunkThrow) {
+  const std::vector<PointField> fields = {
+      {"x", 0, FieldType::FLOAT32, 0.001f}, {"y", 4, FieldType::FLOAT32, 0.001f}, {"z", 8, FieldType::FLOAT32, 0.001f}};
+  const auto decode_with = [&](uint8_t version, uint8_t mask) {
+    // size, geometry mode, predictor, lag, mask kind, mask, [planes], stream sizes, x, y, z of point 0, [listed fields]
+    std::vector<uint8_t> chunk = {0, 0, 0, 0, 1, 0, 0, 1, mask};
+    const std::vector<uint8_t> streams = {1, 1, 5, 5, 5};
+    chunk.insert(chunk.end(), version == 7 ? 1 : 0, 0);
+    chunk.insert(chunk.end(), streams.begin(), streams.end());
+    chunk.insert(chunk.end(), version == 7 ? 1 : 0, 0);
+    chunk[0] = uint8_t(chunk.size() - 4);
+    std::vector<float> out(9);
+    PointcloudDecoder().decode(
+        makeInfo(fields, 3, 1, 12, version, CompressionOption::NONE), ConstBufferView(chunk.data(), chunk.size()),
+        BufferView(reinterpret_cast<uint8_t*>(out.data()), 36));
+    return out[0];
+  };
+  for (const uint8_t version : {6, 7}) {
+    EXPECT_FLOAT_EQ(decode_with(version, 1), 0.002f);
+  }
+  for (const uint8_t bit : {3, 4, 7}) {
+    const auto mask = uint8_t(1 | (1 << bit));
+    EXPECT_FLOAT_EQ(decode_with(6, mask), 0.002f);
+    expectBothThrow([&] { decode_with(7, mask); }, "bit " + std::to_string(bit));
+  }
 }
 
 // Clouds made with integer arithmetic only, the same on every platform: an organized scan and one without rows,
@@ -2898,6 +2927,50 @@ TEST(V6, SpinSectionWithMalformedRingsThrows) {
   }
   expect_throws(flags + 3, {127});         // the columns end after those of the model
   expect_throws(flags + 4, {0x80, 0x20});  // a residual of 2047: a ring beyond 1023
+}
+
+// The rows come from the rings in all the chunks with the model, or in none: here the second chunk has the same rings in
+// a column section instead.
+TEST(V6, SpinSectionsWithAndWithoutRingsThrow) {
+  std::mt19937 rng(103);
+  const auto points = firedScan(2048, ringsUp(32), 0, rng);  // two chunks
+  std::vector<PointField> fields = ousterFields(0.001f);
+  fields = {fields[0], fields[1], fields[2], fields[5]};
+  const auto info = makeInfo(fields, uint32_t(points.size()), 1, sizeof(OusterPoint), 6, CompressionOption::NONE);
+  const auto encoded = encode(info, points.data(), points.size() * sizeof(OusterPoint), 1);
+  const auto chunks = payload(encoded);
+  uint32_t first_size = 0;
+  std::memcpy(&first_size, chunks.data(), sizeof(first_size));
+  const size_t start = encoded.size() - chunks.size() + sizeof(uint32_t) + first_size;  // of the second chunk
+  ConstBufferView view(encoded.data() + start, encoded.size() - start);
+  const auto at = [&] { return encoded.size() - view.size(); };
+  view.trim_front(sizeof(uint32_t));
+  ASSERT_EQ(view.data()[0], 2);
+  view.trim_front(2);
+  detail::readUVarint(view);  // the lag
+  view.trim_front(1 + (view.data()[0] != 0 ? detail::kPointsPerChunk / 8 : 0) + 1);  // the mask, the linked field
+  const size_t flags = at();
+  ASSERT_EQ(encoded[flags] & 5, 4);
+  const uint8_t predictor = encoded[flags + 2];
+  view.trim_front(3);
+  detail::readUVarint(view);  // the first column
+  const size_t rings = at();
+  for (size_t i = 0; i < detail::kPointsPerChunk; ++i) {
+    int64_t value = 0;
+    view.trim_front(decodeVarint(view.data(), view.size(), value));
+  }
+  const auto stream = encoded.begin() + std::ptrdiff_t(rings), stream_end = encoded.begin() + std::ptrdiff_t(at());
+  ASSERT_EQ(encoded.back(), 0);  // no listed fields
+
+  std::vector<uint8_t> changed(encoded.begin(), encoded.begin() + std::ptrdiff_t(flags));
+  changed.push_back(encoded[flags] & ~4);
+  changed.insert(changed.end(), stream_end, encoded.end() - 1);
+  changed.insert(changed.end(), {1, 3, predictor});  // listed: field 3; its section
+  changed.insert(changed.end(), stream, stream_end);
+  const auto size = uint32_t(changed.size() - start - sizeof(uint32_t));
+  std::memcpy(changed.data() + start, &size, sizeof(size));
+  EXPECT_NO_THROW(decode(encoded));
+  expectBothThrow([&] { decode(changed); }, "without rings");
 }
 
 // With a lag of 0 a point would be its own neighbour, which is whatever the previous cloud left in the buffer.

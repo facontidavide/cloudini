@@ -342,6 +342,9 @@ V6GeometryHeader readV6GeometryHeader(ConstBufferView& input, size_t n, uint8_t 
       throw std::runtime_error("V6: truncated validity mask");
     }
     header.valid_bits = {input.data(), mask_bytes};
+    if (version >= 7 && n % 8 != 0 && (header.valid_bits.back() >> (n % 8)) != 0) {
+      throw std::runtime_error("V7: validity bits beyond the points of the chunk");
+    }
     input.trim_front(mask_bytes);
   }
   if (header.mode == V6GeometryMode::Spin) {
@@ -4795,11 +4798,15 @@ std::array<size_t, 2> decodeV6SpinSection(
       throw std::runtime_error("V7: output buffer too small for the cloud of the lidar model");
     }
     state.spin_model = decodeV6SpinModel(input, info, rings);
+    state.spin_rings = rings;
   }
   const V6SpinModel& model = state.spin_model;
   const size_t width = model.cos.size();
   if (width == 0) {
     throw std::runtime_error("V7: lidar model section without a model");
+  }
+  if (rings != state.spin_rings) {
+    throw std::runtime_error("V7: lidar model sections with and without rings in a cloud");
   }
   if (divisor == 0 || divisor >= static_cast<uint64_t>(model.maxDistance())) {
     throw std::runtime_error("V7: divisor of the lidar model distances out of range");
@@ -5033,6 +5040,9 @@ void decodeV7Columns(
     const auto predictor = static_cast<V6Predictor>(coding & kColumnPredictor);
     if (v6UsesLag(predictor) && header.lag == 0) {
       throw std::runtime_error("V7: column section with a lag of 0");
+    }
+    if ((coding & kColumnValidOnly) && header.valid_bits.empty()) {
+      throw std::runtime_error("V7: column section of the valid points without a mask");
     }
     const std::span<const uint8_t> valid_bits =
         (coding & kColumnValidOnly) ? header.valid_bits : std::span<const uint8_t>{};

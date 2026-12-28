@@ -126,8 +126,9 @@ struct V6EncoderState {
 
 // What the decoder keeps from chunk to chunk of one cloud.
 struct V6DecoderState {
-  size_t first_point = 0;  // index of the first point of the next chunk
-  V6SpinModel spin_model;  // from the first chunk that has one
+  size_t first_point = 0;   // index of the first point of the next chunk
+  V6SpinModel spin_model;   // from the first chunk that has one,
+  bool spin_rings = false;  // whose rows come from the rings
 };
 
 size_t V6StageBufferSize(const EncodingInfo& info, size_t points_per_chunk);
