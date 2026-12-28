@@ -112,18 +112,21 @@ std::array<double, 3> unrotate(const Point& p, const Rotation& a) {
   return {p.x * a.c + p.y * a.s, p.y * a.c - p.x * a.s, p.z};
 }
 
-// The line through the points of a row: the main axis of their covariance, pointing away from the sensor.
-Line fitLine(const Point* points, size_t count, const std::vector<Rotation>& columns) {
+// The line through the points of a row: the main axis of their covariance, pointing away from the sensor. Leaves the
+// points in `turned`, unrotated.
+Line fitLine(
+    std::span<const Point> points, const std::vector<Rotation>& columns, std::vector<std::array<double, 3>>& turned) {
+  turned.resize(points.size());
   const std::array<double, 3> base = unrotate(points[0], columns[points[0].column]);  // keeps the sums small
   std::array<double, 3> sum{};
   double xx = 0, xy = 0, xz = 0, yy = 0, yz = 0, zz = 0;
-  for (size_t i = 0; i < count; ++i) {
-    const auto p = unrotate(points[i], columns[points[i].column]);
+  for (size_t i = 0; i < points.size(); ++i) {
+    const auto p = turned[i] = unrotate(points[i], columns[points[i].column]);
     const double x = p[0] - base[0], y = p[1] - base[1], z = p[2] - base[2];
     sum[0] += x, sum[1] += y, sum[2] += z;
     xx += x * x, xy += x * y, xz += x * z, yy += y * y, yz += y * z, zz += z * z;
   }
-  const double n = static_cast<double>(count);
+  const double n = static_cast<double>(points.size());
   const std::array<double, 3> mean = {base[0] + sum[0] / n, base[1] + sum[1] / n, base[2] + sum[2] / n};
   xx -= sum[0] * sum[0] / n, xy -= sum[0] * sum[1] / n, xz -= sum[0] * sum[2] / n;
   yy -= sum[1] * sum[1] / n, yz -= sum[1] * sum[2] / n, zz -= sum[2] * sum[2] / n;
@@ -167,13 +170,14 @@ bool fits(const Line& line, int scale) {
   return std::all_of(line.direction.begin(), line.direction.end(), [limit](double d) { return std::fabs(d) < limit; });
 }
 
-// The line p = O + d * D through the points of a row whose distances d are known: least squares per axis. The
-// default line when the distances are all the same, or D is beyond what the format holds.
-Line fitLineToDistances(const Point* points, size_t count, const std::vector<Rotation>& columns) {
+// The line p = O + d * D through the points of a row whose distances d are known, and which are unrotated in `turned`:
+// least squares per axis. The default line when the distances are all the same, or D is beyond what the format holds.
+Line fitLineToDistances(const Point* points, std::span<const std::array<double, 3>> turned) {
+  const size_t count = turned.size();
   double mean_d = 0.0;
   std::array<double, 3> mean{};
   for (size_t i = 0; i < count; ++i) {
-    const auto p = unrotate(points[i], columns[points[i].column]);
+    const auto& p = turned[i];
     mean_d += points[i].distance;
     for (size_t axis = 0; axis < 3; ++axis) {
       mean[axis] += p[axis];
@@ -187,7 +191,7 @@ Line fitLineToDistances(const Point* points, size_t count, const std::vector<Rot
   double dd = 0.0;
   std::array<double, 3> dp{};
   for (size_t i = 0; i < count; ++i) {
-    const auto p = unrotate(points[i], columns[points[i].column]);
+    const auto& p = turned[i];
     const double d = points[i].distance - mean_d;
     dd += d * d;
     for (size_t axis = 0; axis < 3; ++axis) {
@@ -342,17 +346,26 @@ double findRangeSteps(const std::vector<double>& range, const std::vector<size_t
     if (differences.size() < 256) {
       continue;
     }
-    double best = -1.0, best_steps = steps;
     constexpr int kTries = 12;  // on each side
-    for (int j = -kTries; j <= kTries; ++j) {
-      const double candidate = steps + error * j / kTries;
-      double sum = 0.0;
-      for (const double d : differences) {
-        sum += std::cos(2.0 * std::numbers::pi * candidate * d);
+    std::array<double, 2 * kTries + 1> sums{};
+    for (const double d : differences) {
+      // the sum of cos(2 pi * candidate * d) for candidates in equal steps: a turn from one to the next
+      const double first = 2.0 * std::numbers::pi * (steps - error) * d, turn = 2.0 * std::numbers::pi * error / kTries * d;
+      double c = std::cos(first), s = std::sin(first);
+      const double turn_c = std::cos(turn), turn_s = std::sin(turn);
+      for (double& sum : sums) {
+        sum += c;
+        const double next = c * turn_c - s * turn_s;
+        s = s * turn_c + c * turn_s;
+        c = next;
       }
+    }
+    double best = -1.0, best_steps = steps;
+    for (int j = -kTries; j <= kTries; ++j) {
+      const double sum = sums[static_cast<size_t>(j + kTries)];
       if (sum > best) {
         best = sum;
-        best_steps = candidate;
+        best_steps = steps + error * j / kTries;
       }
     }
     steps = best_steps;
@@ -745,6 +758,7 @@ bool fitFrame(
     }
     std::vector<Line> turned_lines(input.height);
     std::vector<Point> centred;
+    std::vector<std::array<double, 3>> unused;
     for (size_t i = 0, first = 0; i < turned.size(); ++i) {
       const Point& p = points[i];
       const std::array<double, 3> v = {p.x, p.y, p.z};
@@ -753,7 +767,7 @@ bool fitFrame(
       centred.push_back({at(0) - found.value[0], at(1) - found.value[1], at(2), p.column, 0.0, 0.0});
       if (i + 1 == turned.size() || row[i + 1] != row[i]) {
         if (i + 1 - first >= kMinRowPoints) {
-          turned_lines[row[i]] = fitLine(&centred[first], i + 1 - first, steps);
+          turned_lines[row[i]] = fitLine(std::span(centred).subspan(first), steps, unused);
         }
         first = i + 1;
       }
@@ -926,7 +940,15 @@ bool FitV6SpinModel(
 
   // 2. a line per row, then the azimuths again as the angles from the model to the points
   std::vector<Line> lines(height);
-  // `known`: with the distances of the points, that set_distances(r) can change before each round.
+  std::vector<std::array<double, 3>> turned;  // the points of a row, unrotated
+  const auto unrotate_row = [&](size_t r) {
+    turned.resize(row_start[r + 1] - row_start[r]);
+    for (size_t k = 0; k < turned.size(); ++k) {
+      const Point& p = points[row_start[r] + k];
+      turned[k] = unrotate(p, columns[p.column]);
+    }
+  };
+  // `known`: with the distances of the points, that set_distances(r) can change before each round, from `turned`.
   const auto fit_rounds = [&](int rounds, bool known, auto&& set_distances) {
     for (int round = 0; round < rounds; ++round) {
       std::vector<Rotation> sums(width, {0.0, 0.0});
@@ -935,14 +957,20 @@ bool FitV6SpinModel(
         if (count < kMinRowPoints) {
           continue;  // no line: it says nothing about the azimuths
         }
-        set_distances(r);
-        const Point* row = points.data() + row_start[r];
-        const Line line = lines[r] = known ? fitLineToDistances(row, count, columns) : fitLine(row, count, columns);
+        const std::span<const Point> row = std::span(points).subspan(row_start[r], count);
+        if (known) {
+          unrotate_row(r);
+          set_distances(r);
+          lines[r] = fitLineToDistances(row.data(), turned);
+        } else {
+          lines[r] = fitLine(row, columns, turned);
+        }
+        const Line line = lines[r];
         for (size_t i = row_start[r]; i < row_start[r + 1]; ++i) {
           const Point& p = points[i];
           double d = p.distance;
           if (!known) {
-            const auto q = unrotate(p, columns[p.column]);
+            const auto& q = turned[i - row_start[r]];
             d = std::nearbyint(
                 (q[0] - line.origin[0]) * line.direction[0] + (q[1] - line.origin[1]) * line.direction[1] +
                 (q[2] - line.origin[2]) * line.direction[2]);
@@ -1060,9 +1088,8 @@ bool FitV6SpinModel(
   // 4. the same with the distances as numbers of range steps
   const auto fit_steps = [&](V6SpinModel& in_steps) {
     std::vector<double> range_of_unit(height, 0.0);  // mm per unit of the distance along the line of a row
-    const auto range = [&](size_t r, const Point& p) {
+    const auto range = [&](size_t r, const std::array<double, 3>& q) {  // of an unrotated point
       const Line& line = lines[r];
-      const auto q = unrotate(p, columns[p.column]);
       return range_of_unit[r] *
              ((q[0] - line.origin[0]) * line.direction[0] + (q[1] - line.origin[1]) * line.direction[1] +
               (q[2] - line.origin[2]) * line.direction[2]);
@@ -1077,8 +1104,9 @@ bool FitV6SpinModel(
     std::vector<size_t> sample_start = {0};
     for (size_t r = 0; r < height; r += height / 32 + 1) {
       set_unit(r);
-      for (size_t i = row_start[r]; i < row_start[r + 1]; ++i) {
-        sample.push_back(range(r, points[i]));
+      unrotate_row(r);
+      for (const auto& q : turned) {
+        sample.push_back(range(r, q));
       }
       sample_start.push_back(sample.size());
     }
@@ -1088,13 +1116,13 @@ bool FitV6SpinModel(
       const auto count_steps = [&](size_t r) {
         set_unit(r);
         std::complex<double> sum = 0.0;
-        const size_t stride = (row_start[r + 1] - row_start[r]) / 256 + 1;
-        for (size_t i = row_start[r]; i < row_start[r + 1]; i += stride) {
-          sum += std::polar(1.0, 2.0 * std::numbers::pi * steps_per_mm * range(r, points[i]));
+        const size_t stride = turned.size() / 256 + 1;
+        for (size_t k = 0; k < turned.size(); k += stride) {
+          sum += std::polar(1.0, 2.0 * std::numbers::pi * steps_per_mm * range(r, turned[k]));
         }
         const double offset = std::arg(sum) / (2.0 * std::numbers::pi);
-        for (size_t i = row_start[r]; i < row_start[r + 1]; ++i) {
-          points[i].distance = std::nearbyint(steps_per_mm * range(r, points[i]) - offset);
+        for (size_t k = 0; k < turned.size(); ++k) {
+          points[row_start[r] + k].distance = std::nearbyint(steps_per_mm * range(r, turned[k]) - offset);
         }
       };
       if (fit_rounds(kStepRounds, true, count_steps) && to_fixed_point(true, in_steps)) {
