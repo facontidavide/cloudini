@@ -555,6 +555,42 @@ TEST(V6, SpinModelInRangeSteps) {
   }
 }
 
+// A sensor that is tilted by more than a model can say: the points are much nearer to that frame, but there is no model
+// in it. Those in the frame of the cloud stay, also the one in range steps.
+TEST(V6, SpinModelOfATiltThatIsTooLarge) {
+  std::mt19937 rng(97);
+  const uint32_t width = 1024, height = 32;
+  const double step = 8.0, tilt = 0.04;  // the limit is 1/32
+  std::vector<float> xyz;
+  for (uint32_t i = 0; i < width * height; ++i) {
+    const double range = 0.001 * step * std::round((2000.0 + double(rng() % 1500)) / step);
+    const double az = 6.283185307179586 * double(i % width) / width, el = 0.4 - 0.8 * double(i / width) / height;
+    const double x = range * std::cos(el) * std::cos(az), y = range * std::cos(el) * std::sin(az);
+    const double z = range * std::sin(el);
+    xyz.push_back(float(x));
+    xyz.push_back(float(y * std::cos(tilt) - z * std::sin(tilt)));
+    xyz.push_back(float(y * std::sin(tilt) + z * std::cos(tilt)));
+  }
+  const detail::V6SpinInput input{
+      reinterpret_cast<const uint8_t*>(xyz.data()), 12, {0, 4, 8}, {1000.0, 1000.0, 1000.0}, width, height, {}};
+  detail::V6SpinModel expected, expected_in_steps, model, in_steps, other_frame, other_in_steps;
+  ASSERT_TRUE(detail::FitV6SpinModel(input, expected, &expected_in_steps));
+  ASSERT_TRUE(expected_in_steps.in_steps);
+  ASSERT_TRUE(detail::FitV6SpinModel(input, model, &in_steps, &other_frame, &other_in_steps));
+  EXPECT_TRUE(other_frame.empty());
+  EXPECT_TRUE(other_in_steps.empty());
+  for (const auto& [a, b] : {std::pair{&model, &expected}, {&in_steps, &expected_in_steps}}) {
+    EXPECT_EQ(a->cos, b->cos);
+    EXPECT_EQ(a->sin, b->sin);
+    EXPECT_EQ(a->in_steps, b->in_steps);
+    ASSERT_EQ(a->rows.size(), b->rows.size());
+    for (size_t r = 0; r < a->rows.size(); ++r) {
+      EXPECT_EQ(a->rows[r].origin, b->rows[r].origin) << r;
+      EXPECT_EQ(a->rows[r].direction, b->rows[r].direction) << r;
+    }
+  }
+}
+
 // With a range field the model takes its distances from it, and the field has no section of its own. It must
 // decode exactly: where it is not a distance, in one chunk or everywhere, the chunk codes it as usual. Other
 // integer fields choose their modes as without the model.

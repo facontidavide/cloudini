@@ -23,6 +23,8 @@
 #include <limits>
 #include <numbers>
 #include <numeric>
+#include <optional>
+#include <tuple>
 #include <utility>
 
 namespace Cloudini::detail {
@@ -442,7 +444,8 @@ constexpr size_t kMotionColumns = 256;
 // quantization steps; infinity when there is no solution.
 double solveFrame(
     const std::vector<Point>& points, const std::vector<uint32_t>& row, std::vector<Rotation> columns,
-    std::vector<Line> lines, bool free_rows, size_t frame_size, Frame& frame) {
+    std::vector<Line> lines, bool free_rows, size_t frame_size, Frame& frame,
+    std::vector<double>* distances = nullptr) {
   constexpr double kNone = std::numeric_limits<double>::infinity();
   // The unknowns: 4 per row, the offset of the origin and of the direction in two directions across the line, and the
   // motion. That of each column is eliminated.
@@ -505,11 +508,18 @@ double solveFrame(
       }
       sorted[i] = std::hypot(r.value[0], r.value[1]);
     }
+    std::vector<double> in_order;
+    if (distances) {
+      in_order = sorted;
+    }
     const double middle = median(sorted);
     const bool better = middle < before, much_better = middle < 0.98 * before;
     if (better) {
       before = middle;
       frame = solved;
+      if (distances) {
+        *distances = std::move(in_order);
+      }
     }
     if (!much_better || round == kMotionRounds) {
       break;  // as near as it gets
@@ -745,11 +755,14 @@ double centreHeight(const std::vector<Line>& lines) {
 // The frame in which some points of a cloud, with the coordinates of the cloud, are nearest to a model. `columns` and
 // `lines` are those of the model in the frame of the cloud, when it has one. A centre that explains the points is
 // enough; else there is also a motion, from the start that ends nearest to the points. Returns their median distance to
-// that model, in quantization steps; infinity when there is none.
+// that model, in quantization steps; infinity when there is none. `distances` has that of every point, NaN
+// for those that the model was not fitted to.
 double fitFrame(
     const std::vector<Point>& points, const std::vector<uint32_t>& row, const std::vector<Rotation>& columns,
-    const std::vector<Line>& lines, bool has_model, const V6SpinInput& input, Frame& frame) {
+    const std::vector<Line>& lines, bool has_model, const V6SpinInput& input, Frame& frame,
+    std::vector<double>& distances) {
   double best = std::numeric_limits<double>::infinity();
+  std::vector<double> of_points;
   Frame found;
   double direction = 1.0;
   const auto& inv = input.inv_resolution;
@@ -781,16 +794,18 @@ double fitFrame(
     for (Line& line : turned_lines) {
       line.origin[2] -= found.centre_z;
     }
-    best = solveFrame(turned, row, steps, turned_lines, /*free_rows=*/true, Frame::kCentre, found);
+    best = solveFrame(turned, row, steps, turned_lines, /*free_rows=*/true, Frame::kCentre, found, &distances);
     frame = found;
     if (best <= 1.0) {
       return best;
     }
     if (std::isfinite(best)) {
-      const double moving = solveFrame(turned, row, steps, turned_lines, /*free_rows=*/true, Frame::kSize, found);
+      const double moving =
+          solveFrame(turned, row, steps, turned_lines, /*free_rows=*/true, Frame::kSize, found, &of_points);
       if (moving < best) {
         best = moving;
         frame = found;
+        distances = of_points;
       }
       if (best <= 1.0) {
         return best;
@@ -800,17 +815,24 @@ double fitFrame(
   if (has_model) {
     std::vector<Point> far;
     std::vector<uint32_t> far_row;
+    std::vector<size_t> far_index;
     for (size_t i = 0; i < points.size(); ++i) {
       if (points[i].azimuth_weight > 0.0 && lines[row[i]].fitted) {
         far.push_back(points[i]);
         far_row.push_back(row[i]);
+        far_index.push_back(i);
       }
     }
     Frame moving;
-    const double distance = solveFrame(far, far_row, columns, lines, /*free_rows=*/true, Frame::kSize, moving);
+    const double distance =
+        solveFrame(far, far_row, columns, lines, /*free_rows=*/true, Frame::kSize, moving, &of_points);
     if (distance < best) {
       best = distance;
       frame = moving;
+      distances.assign(points.size(), std::numeric_limits<double>::quiet_NaN());
+      for (size_t k = 0; k < far.size(); ++k) {
+        distances[far_index[k]] = of_points[k];
+      }
     }
   }
   return best;
@@ -1077,34 +1099,42 @@ bool FitV6SpinModel(
   // Some points for the search of another frame, when most are off this model.
   std::vector<Point> sample;
   std::vector<uint32_t> sample_row;
-  std::vector<double> sample_distances;  // to the lines of this model
+  std::vector<size_t> far_sample;     // of the sample, those that say how good this model is,
+  std::vector<double> far_distances;  // and how far they are from its lines
   if (other_frame && input.distance.empty()) {
-    size_t far = 0, off = 0;
+    size_t off = 0;
     const size_t rows_step = (height + kMotionRows - 1) / kMotionRows;
     const size_t columns_step = (width + kMotionColumns - 1) / kMotionColumns;
     for (size_t r = 0; r < height; r += rows_step) {
       for (size_t i = row_start[r]; i < row_start[r + 1]; ++i) {
         if (points[i].column % columns_step == 0) {
           const bool is_far = lines[r].fitted && points[i].azimuth_weight > 0.0;
-          far += is_far;
-          sample_distances.push_back(distance_to_line(points[i], lines[r]));
-          off += is_far && sample_distances.back() > 1.0;
+          if (is_far) {
+            far_sample.push_back(sample.size());
+            far_distances.push_back(distance_to_line(points[i], lines[r]));
+            off += far_distances.back() > 1.0;
+          }
           sample.push_back(points[i]);
           sample_row.push_back(static_cast<uint32_t>(r));
         }
       }
     }
-    if (fitted && 2 * off <= far) {
+    if (fitted && 2 * off <= far_sample.size()) {
       sample.clear();
     }
   }
   Frame other;
   bool much_better = false;  // than the frame of the cloud
   if (!sample.empty()) {
-    const double distance = fitFrame(sample, sample_row, columns, lines, fitted, input, other);
-    much_better = distance < kOtherFrameOnly * median(sample_distances);
-    if (!std::isfinite(distance)) {
+    std::vector<double> distances;
+    if (!std::isfinite(fitFrame(sample, sample_row, columns, lines, fitted, input, other, distances))) {
       sample.clear();
+    } else if (fitted) {
+      std::vector<double> other_distances;  // of the same points
+      for (const size_t i : far_sample) {
+        other_distances.push_back(distances[i]);
+      }
+      much_better = median(other_distances) < kOtherFrameOnly * median(far_distances);
     }
   }
   // 4. the same with the distances as numbers of range steps
@@ -1158,55 +1188,63 @@ bool FitV6SpinModel(
   if (sample.empty()) {
     return fitted;
   }
-  frame = other;
 
   // 5. the same for the points as the sensor saw them. Then the points far from the lines are other ones than before,
   // such as returns from two surfaces: they are left out.
-  for (Point& p : points) {
-    const std::array<double, 3> v = {p.x, p.y, p.z};
-    const auto m = frame.back(
-        v[v6SpinCoordinate(frame.axis, 0)], v[v6SpinCoordinate(frame.axis, 1)], v[v6SpinCoordinate(frame.axis, 2)],
-        timeOf(p.column, width));
-    const double distance = std::hypot(m[0], m[1]);
-    p = {m[0], m[1], m[2], p.column, 0.0, distance > input.inv_resolution[0] ? 1.0 / distance : 0.0};
-  }
-  if (!fit_azimuths()) {
-    return fitted;
-  }
-  std::vector<double> sorted;
-  for (int trim = 0; trim < kTrims; ++trim) {
-    if (!fit_rounds(3, false, [](size_t) {})) {
-      return fitted;
+  const auto fit_other_frame = [&] {
+    frame = other;
+    for (Point& p : points) {
+      const std::array<double, 3> v = {p.x, p.y, p.z};
+      const auto m = frame.back(
+          v[v6SpinCoordinate(frame.axis, 0)], v[v6SpinCoordinate(frame.axis, 1)], v[v6SpinCoordinate(frame.axis, 2)],
+          timeOf(p.column, width));
+      const double distance = std::hypot(m[0], m[1]);
+      p = {m[0], m[1], m[2], p.column, 0.0, distance > input.inv_resolution[0] ? 1.0 / distance : 0.0};
     }
-    sorted.clear();
-    for (size_t r = 0; r < height; ++r) {
-      for (size_t i = row_start[r]; i < row_start[r + 1]; ++i) {
-        points[i].distance = distance_to_line(points[i], lines[r]);
-        sorted.push_back(points[i].distance);
+    if (!fit_azimuths()) {
+      return false;
+    }
+    std::vector<double> sorted;
+    for (int trim = 0; trim < kTrims; ++trim) {
+      if (!fit_rounds(3, false, [](size_t) {})) {
+        return false;
       }
-    }
-    if (sorted.empty()) {
-      return fitted;
-    }
-    const double limit = 3.0 * median(sorted) + 0.05;
-    size_t kept = 0;
-    for (size_t r = 0, i = 0; r < height; ++r) {
-      for (const size_t end = row_start[r + 1]; i < end; ++i) {
-        if (points[i].distance <= limit) {
-          points[kept++] = points[i];
+      sorted.clear();
+      for (size_t r = 0; r < height; ++r) {
+        for (size_t i = row_start[r]; i < row_start[r + 1]; ++i) {
+          points[i].distance = distance_to_line(points[i], lines[r]);
+          sorted.push_back(points[i].distance);
         }
       }
-      row_start[r + 1] = kept;
+      if (sorted.empty()) {
+        return false;
+      }
+      const double limit = 3.0 * median(sorted) + 0.05;
+      size_t kept = 0;
+      for (size_t r = 0, i = 0; r < height; ++r) {
+        for (const size_t end = row_start[r + 1]; i < end; ++i) {
+          if (points[i].distance <= limit) {
+            points[kept++] = points[i];
+          }
+        }
+        row_start[r + 1] = kept;
+      }
+      points.resize(kept);
     }
-    points.resize(kept);
-  }
-  if (fit_rounds(3, false, [](size_t) {}) && to_fixed_point(false, *other_frame)) {
+    return fit_rounds(3, false, [](size_t) {}) && to_fixed_point(false, *other_frame);
+  };
+  const auto before = much_better ? std::optional(std::tuple(points, row_start, columns, lines)) : std::nullopt;
+  if (fit_other_frame()) {
     if (much_better) {
       model = {};
     }
     if (other_in_steps) {
       fit_steps(*other_in_steps);
     }
+  } else if (much_better && in_steps) {  // the model of the frame of the cloud is all there is: with its range steps
+    std::tie(points, row_start, columns, lines) = *before;
+    frame = {};
+    fit_steps(*in_steps);
   }
   return fitted;
 }
