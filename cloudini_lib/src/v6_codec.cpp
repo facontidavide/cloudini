@@ -3273,7 +3273,13 @@ class V6CloudEncoder {
   void unpackValidBits(std::span<const uint8_t> valid_bits, size_t n) {
     std::vector<uint8_t>& valid = state_.scratch->column_valid;
     valid.resize(valid_bits.empty() ? 0 : n);
-    for (size_t i = 0; i < valid.size(); ++i) {
+    size_t i = 0;
+    for (; i + 8 <= valid.size(); i += 8) {  // bit k of the byte to byte k, as 0x80 after the sum
+      const uint64_t bits = (valid_bits[i / 8] * 0x0101010101010101u) & 0x8040201008040201u;
+      const uint64_t bytes = ((bits + 0x7F7F7F7F7F7F7F7Fu) >> 7) & 0x0101010101010101u;
+      std::memcpy(&valid[i], &bytes, sizeof(bytes));
+    }
+    for (; i < valid.size(); ++i) {
       valid[i] = (valid_bits[i / 8] >> (i % 8)) & 1u;
     }
   }
@@ -4220,10 +4226,15 @@ bool decodeV6SpinBlocks(
   const std::optional<V6SpinRings4> rings4 = Rings ? std::make_optional<V6SpinRings4>(model, grid) : std::nullopt;
   V6SpinMotionLookup motions(model);
   alignas(16) uint8_t codes[64 + 4] = {};  // 4 can be read from any point of the block
-  alignas(16) int32_t correction[3][64 + 4] = {};
+  // what the escaped corrections of a block add to those of their code, 0 for all others
+  alignas(16) int32_t extra[3][64 + 4] = {};
+  constexpr std::array<int32_t, 3> kEscapeCorrection = {-1, -1, 2};  // of kV6SpinEscape, unpacked as the other codes
+  // With an escaped correction up to this one, |q| stays below 1.87 * 2^23 + 2^20 < 2^24: see v6SpinPredict.
+  constexpr int64_t kMaxFloatExactEscape = int64_t{1} << 20;
 
-  // `count` points (4, or fewer at the end of a row or of the chunk) from point i, lane k of the block's arrays
-  auto decode4 = [&]<bool Escapes>(size_t i, size_t k, size_t count, unsigned valid) __attribute__((always_inline)) {
+  // `count` points (4, or fewer at the end of a row or of the chunk) from point i, lane k of the block's arrays.
+  // `exact`: the floats need double precision.
+  auto decode4 = [&]<bool Escapes>(size_t i, size_t k, size_t count, unsigned valid, bool exact) __attribute__((always_inline)) {
     __m128i d = _mm_mullo_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(distance + i)), divisor4);
     const int32_t *cos = model.cos.data() + (Rings ? 0 : column), *sin = model.sin.data() + (Rings ? 0 : column);
     int32_t cos_end[4] = {}, sin_end[4] = {};
@@ -4253,11 +4264,6 @@ bool decodeV6SpinBlocks(
     if (valid == 0) {
       v[0] = v[1] = v[2] = invalid_value;
       d = _mm_setzero_si128();
-    } else if constexpr (Escapes) {
-      for (size_t axis = 0; axis < 3; ++axis) {
-        q[axis] = _mm_add_epi32(q[axis], _mm_loadu_si128(reinterpret_cast<const __m128i*>(correction[axis] + k)));
-        v[axis] = v6ReconstructExact4(q[axis], resolution_d[axis], resolution_d[axis]);
-      }
     } else {
       // code = (ex + 1) + 3 (ey + 1) + 9 (ez + 1); x / 9 and x / 3 as products, exact for x < 27 and x < 9
       int32_t code4;
@@ -4271,8 +4277,14 @@ bool decodeV6SpinBlocks(
       q[0] = _mm_sub_epi32(_mm_add_epi32(q[0], ex), one);
       q[1] = _mm_sub_epi32(_mm_add_epi32(q[1], ey), one);
       q[2] = _mm_sub_epi32(_mm_add_epi32(q[2], ez), one);
+      if constexpr (Escapes) {
+        for (size_t axis = 0; axis < 3; ++axis) {
+          q[axis] = _mm_add_epi32(q[axis], _mm_loadu_si128(reinterpret_cast<const __m128i*>(extra[axis] + k)));
+        }
+      }
       for (size_t axis = 0; axis < 3; ++axis) {  // |q| < 2^24, exact in a float: see v6SpinPredict
-        v[axis] = _mm_mul_ps(_mm_cvtepi32_ps(q[axis]), resolution[axis]);
+        v[axis] = Escapes && exact ? v6ReconstructExact4(q[axis], resolution_d[axis], resolution_d[axis])
+                                   : _mm_mul_ps(_mm_cvtepi32_ps(q[axis]), resolution[axis]);
       }
     }
     if (valid != 0xF && valid != 0) {
@@ -4323,15 +4335,17 @@ bool decodeV6SpinBlocks(
     const uint64_t valid = v6ValidWord(header.valid_bits, first) & block_bits;
 
     // 1. the correction bytes, 0 for the invalid points
-    bool escapes = !normal_resolutions;
+    uint64_t escaped = 0;  // the points with an escaped correction
     if (valid == block_bits) {
       std::memcpy(codes, code, count);
       code += count;
     } else if (section_end - code > 64) {  // without branches on the validity, hard to predict
-      for (size_t k = 0; k < count; ++k) {
-        const auto is_valid = static_cast<uint8_t>((valid >> k) & 1u);
-        codes[k] = static_cast<uint8_t>(*code * is_valid);
-        code += is_valid;
+      for (size_t k = 0; k < count; k += 8) {
+        const auto mask = static_cast<uint8_t>(valid >> k);
+        const __m128i shuffle = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kBytePlanes.spread[mask].data()));
+        const __m128i next = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(code));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(codes + k), _mm_shuffle_epi8(next, shuffle));
+        code += kBytePlanes.count[mask];
       }
     } else {
       for (size_t k = 0; k < count; ++k) {
@@ -4355,25 +4369,28 @@ bool decodeV6SpinBlocks(
           _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(largest_code, escape_code), escape_code)) != 0xFFFF) {
         return false;
       }
-      escapes |= _mm_movemask_epi8(_mm_cmpeq_epi8(largest_code, escape_code)) != 0;
-    }
-    if (escapes) {
-      for (size_t k = 0; k < 64; ++k) {
-        const int32_t c = codes[k];
-        correction[0][k] = c % 3 - 1, correction[1][k] = c / 3 % 3 - 1, correction[2][k] = c / 9 - 1;
-        if (c != kV6SpinEscape) {
-          continue;
-        }
-        for (auto& axis : correction) {
-          int64_t value = 0;
-          constexpr int64_t kLimit = int64_t{1} << 28;  // the sum with the prediction fits int32
-          if (!v6ReadResidual<true>(escape, section_end, value) || value >= kLimit || value <= -kLimit) {
-            return false;
-          }
-          axis[k] = static_cast<int32_t>(value);
+      if (_mm_movemask_epi8(_mm_cmpeq_epi8(largest_code, escape_code)) != 0) {
+        for (size_t k = 0; k < 64; k += 16) {
+          const __m128i equal =
+              _mm_cmpeq_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(codes + k)), escape_code);
+          escaped |= static_cast<uint64_t>(static_cast<uint32_t>(_mm_movemask_epi8(equal))) << k;
         }
       }
     }
+    bool exact = !normal_resolutions;
+    for (uint64_t rest = escaped; rest != 0; rest &= rest - 1) {
+      const auto k = static_cast<size_t>(std::countr_zero(rest));
+      for (size_t axis = 0; axis < 3; ++axis) {
+        int64_t value = 0;
+        constexpr int64_t kLimit = int64_t{1} << 28;  // the sum with the prediction fits int32
+        if (!v6ReadResidual<true>(escape, section_end, value) || value >= kLimit || value <= -kLimit) {
+          return false;
+        }
+        exact |= value > kMaxFloatExactEscape || value < -kMaxFloatExactEscape;
+        extra[axis][k] = static_cast<int32_t>(value) - kEscapeCorrection[axis];
+      }
+    }
+    const bool with_extra = escaped != 0 || exact;
 
     // 2. the points, 4 at a time within a row
     if constexpr (Rings) {
@@ -4388,11 +4405,14 @@ bool decodeV6SpinBlocks(
       while (k < row_end) {
         const size_t lanes = std::min<size_t>(4, row_end - k);
         const auto valid4 = static_cast<unsigned>(valid >> k) & 0xFu;
-        escapes ? decode4.template operator()<true>(first + k, k, lanes, valid4)
-                : decode4.template operator()<false>(first + k, k, lanes, valid4);
+        with_extra ? decode4.template operator()<true>(first + k, k, lanes, valid4, exact)
+                   : decode4.template operator()<false>(first + k, k, lanes, valid4, false);
         k += lanes;
         column += lanes;
       }
+    }
+    if (escaped != 0) {
+      std::memset(extra, 0, sizeof(extra));
     }
   }
   return true;
