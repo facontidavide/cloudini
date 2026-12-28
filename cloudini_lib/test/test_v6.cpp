@@ -2278,6 +2278,28 @@ TEST(V6, SpinModelOnRingsBeforeOtherV4Fields) {
   }
 }
 
+// Points of a firing that are swapped, but not in the part of the cloud that tells the places of the rings: the places
+// are those of the model, but its columns are not.
+TEST(V6, SpinModelOnRingsThatStepBack) {
+  std::mt19937 rng(102);
+  PointcloudEncoder encoder(
+      makeInfo(ousterFields(0.001f), 2048 * 32, 1, sizeof(OusterPoint), 6, CompressionOption::NONE));
+  encoder.setLidarModel(1);
+  std::vector<uint8_t> encoded;
+  for (const bool swapped : {false, true, false, true, true, true, true}) {
+    auto points = firedScan(2048, interleavedRings(), 0, rng);
+    for (size_t i = detail::kPointsPerChunk; swapped && i < points.size(); i += 2) {
+      std::swap(points[i], points[i + 1]);
+    }
+    const size_t bytes = points.size() * sizeof(OusterPoint);
+    encoder.encode(ConstBufferView(reinterpret_cast<const uint8_t*>(points.data()), bytes), encoded);
+    std::vector<uint8_t> decoded;
+    EXPECT_NO_THROW(decoded = decode(encoded));
+    EXPECT_TRUE(decoded == decode(encode(encoder.getEncodingInfo(), points.data(), bytes)));
+  }
+  EXPECT_EQ(payload(encoded)[sizeof(uint32_t)], 2);  // with a model of its own in the end
+}
+
 // The places of the rings, and the columns that they give: those of the firings, for each ring from some firing on.
 TEST(V6, RingPlacesAndColumns) {
   std::mt19937 rng(90);

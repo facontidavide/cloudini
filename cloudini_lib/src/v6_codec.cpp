@@ -2428,10 +2428,12 @@ class V6CloudEncoder {
     state_.spin.points = state_.spin.misses = 0;  // of this cloud, from here on
   }
 
-  // The rows of the cloud are those that the state is for. The highest rings may have no return in this cloud.
+  // The rows of the cloud, and how its columns follow from them, are those that the state is for. The highest rings may
+  // have no return in this cloud.
   bool hasRowsOfState() const {
+    const V6SpinModel& model = state_.spin.chosen.model;
     return state_.spin.rings == (grid_ != nullptr) &&
-           (!grid_ || state_.spin.chosen.model.empty() || grid_->places == state_.spin.chosen.model.places) &&
+           (!grid_ || model.empty() || (grid_->places == model.places && grid_->back_step == model.back_step)) &&
            (grid_ ? spin_height_ <= state_.spin.height : spin_height_ == state_.spin.height);
   }
 
