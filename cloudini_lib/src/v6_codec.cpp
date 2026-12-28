@@ -51,20 +51,24 @@ namespace Cloudini::detail {
 //   geometry section   u8 mode (V6GeometryMode):
 //                        Raw: the x, y and z FLOAT32 columns, n values each.
 //                        Predicted: u8 predictor (V6Predictor), uvarint lag K, u8 mask kind (V6MaskKind),
-//                          [ceil(n / 8) validity bytes, LSB first, when there is a mask],
+//                          [ceil(n / 8) validity bytes, LSB first, when there is a mask; version 7: the bits after
+//                          the last point are 0],
 //                          [version 7: u8 planes, bit k set when stream k is stored as byte planes, see
 //                          byte_planes.hpp; bits 3 to 7 are reserved, 0],
 //                          uvarint size of the x stream, uvarint size of the y stream,
 //                          then the x, y and z streams: one varint per valid point (encodeVarint64,
-//                          0 = NaN), the residual of the quantized value against the prediction.
+//                          0 = NaN), the residual of the quantized value against the prediction. For the
+//                          predictions a NaN has the value predicted for it, and an invalid point that of the point
+//                          before it, 0 at the start.
 //                        Spin (version 7 or newer): predictor, lag and mask as above, for the distances;
 //                          u8 1 + the index of the integer field whose values are the distances, 0 for none:
 //                          the field has no integer section in this chunk, and is 0 at every invalid point;
 //                          [uvarint g when there is a field: d is g times the value v that its stream codes];
 //                          u8 flags: bit 0, the parameters of the model follow (the first chunk with this mode, and
-//                          no other);
+//                          no other: a message has at most one model);
 //                          bit 1, the d stream is stored as byte planes; bit 2, the row of every point is its ring, not
-//                          given by the size of the cloud; bits 3 to 7 are reserved, 0;
+//                          given by the size of the cloud: in all the chunks with this mode, or in none; bits 3 to 7
+//                          are reserved, 0;
 //                          [with bit 2: u8 1 + the index of the field with the ring, which has no other section in this
 //                          chunk: an integer of up to 32 bits, or a FLOAT32 with a resolution, whose quantized values
 //                          are the rings; u8 predictor (V6Predictor); uvarint column of the
@@ -81,23 +85,35 @@ namespace Cloudini::detail {
 //                          bit 3: the V6SpinMotion, V (3 values) and then w0 and w1 (2 each); with bit 4: uvarint
 //                          back_step, and a uvarint place per row (V6RingGrid), each number from 0 to height - 1 once],
 //                          uvarint size of the d stream, then three streams: d (or v), one varint per valid point (the
-//                          residual against the predictor as in a column section: rows of K values, and a point
-//                          without a valid position counts as its prediction); the corrections
+//                          residual against the predictor as in a column section that codes only the valid points,
+//                          see "Predictors of the columns"); the corrections
 //                          e = q - v6SpinPredict, in the x, y, z of the model (see v6SpinCoordinate), one byte per
 //                          valid point, (ex + 1) + 3 (ey + 1) + 9 (ez + 1) when all three are in [-1, 1], else
 //                          kV6SpinEscape; and ex, ey, ez of each escaped point as varints.
 //   listed fields      (version 7) uvarint, bit k set when field 3 + k is in a section of its own at the end of the
-//                        chunk, and in none of the next three.
-//   float columns      every other FLOAT32 field with a resolution: u8 mode, then the raw values or
-//                        one residual stream with the Previous predictor.
-//   regular columns    every other non-integer field: its V4 field encoder run over the points.
-//   integer sections   the V5 adaptive sections.
+//                        chunk, and in none of the next two. The bits are for the fields 3 to 66; the encoder lists
+//                        only fields with an index below kMaxListedFields.
+//   regular columns    every other field that is not an integer of 16 to 64 bits, in field order. A FLOAT32 field with
+//                        a resolution: u8 mode, then the raw values (0), or one residual stream with the Previous
+//                        predictor (1). Any other field: its V4 field encoder run over the points.
+//   integer sections   the V5 adaptive sections of the other integer fields, in field order.
 //   column sections    (version 7) one per listed field, in any order: u8 index of the field, u8 coding
 //                        (the kColumn* constants), then a varint per coded point, the residual of the value (an integer
-//                        of 32 bits, or the quantized float) against the predictor, modulo 2^32. The predictors work in
-//                        rows of K values, see v7MedianRows.
+//                        of 16 or 32 bits, or the quantized float) against the predictor, modulo 2^32. The coded points
+//                        are all, or with kColumnValidOnly those that the mask of the chunk has as valid: the field is 0
+//                        at the others.
+//
+// Predictors of the columns: as for x, y, z, with the lag K of the geometry header (0 with raw geometry, which leaves
+// Previous and SecondOrder), but Median works in rows of K values, see v7MedianRows. A point that is not coded has, for
+// the predictions of the next ones, the value predicted for it; but with SecondOrder the value before it, 0 at the
+// start. So SecondOrder predicts no change after such a point: of 10, 12, not coded, 14 the last residual is 2.
+//
+// The spin section has the fields of the distances and of the rings as 1 + index in a u8: only the fields 3 to 254 can
+// be these.
 //
 // The decoder rejects a message with a reserved bit or value, or with a number beyond the limits in v6_spin_model.hpp.
+// In version 7 also: a second model, chunks with rows from the rings and from the size of the cloud, validity bits after
+// the last point of a chunk, and kColumnValidOnly in a chunk without a mask.
 //
 // The prediction of the spin model, in integers: >> rounds down, / towards 0, and every product and sum is exact (the
 // limits keep them in 64 bits) but where "modulo" is said. F is the fraction, S the scale; O, D, T, V, w0, w1 are the
