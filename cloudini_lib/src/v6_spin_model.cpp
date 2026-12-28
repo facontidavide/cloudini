@@ -448,19 +448,33 @@ double solveFrame(
   }
   struct Residual {
     double along;
-    std::array<std::array<double, 3>, 2> across;  // two directions across the line
-    std::array<double, 2> value;                  // in these directions
+    std::array<double, 2> value;  // in the two directions across the line
   };
   std::vector<Residual> residuals(points.size());
+  std::vector<double> times;  // of the used columns
+  for (const size_t c : used_columns) {
+    times.push_back(timeOf(c, columns.size()));
+  }
+  std::vector<std::array<std::array<double, 3>, 2>> across(used_rows.size());  // two directions across each line
   std::vector<double> sorted(points.size());
   double before = kNone;  // the median distance to the model, of the last round
   Frame solved = frame;
   for (int round = 0; round <= kMotionRounds; ++round) {
+    for (size_t r = 0; r < used_rows.size(); ++r) {
+      const auto& d = lines[used_rows[r]].direction;
+      const double level = std::hypot(d[0], d[1]);
+      if (!(level > 1e-3)) {
+        return kNone;  // a line along z
+      }
+      across[r][0] = {-d[1] / level, d[0] / level, 0.0};
+      across[r][1] = {-d[2] * d[0] / level, -d[2] * d[1] / level, level};
+    }
     for (size_t i = 0; i < points.size(); ++i) {
       const Point& p = points[i];
       const Line& line = lines[row[i]];
       const auto& d = line.direction;
-      const auto m = solved.back(p.x, p.y, p.z, timeOf(p.column, columns.size()));
+      const auto& e = across[row_index[row[i]] - 1];
+      const auto m = solved.back(p.x, p.y, p.z, times[column_index[p.column] - 1]);
       auto q = unrotate({m[0], m[1], m[2], p.column, 0.0, 0.0}, columns[p.column]);
       Residual& r = residuals[i];
       r.along = 0.0;
@@ -468,14 +482,8 @@ double solveFrame(
         q[axis] -= line.origin[axis];
         r.along += q[axis] * d[axis];
       }
-      const double level = std::hypot(d[0], d[1]);
-      if (!(level > 1e-3)) {
-        return kNone;  // a line along z
-      }
-      r.across[0] = {-d[1] / level, d[0] / level, 0.0};
-      r.across[1] = {-d[2] * d[0] / level, -d[2] * d[1] / level, level};
       for (size_t k = 0; k < 2; ++k) {
-        r.value[k] = q[0] * r.across[k][0] + q[1] * r.across[k][1] + q[2] * r.across[k][2];
+        r.value[k] = q[0] * e[k][0] + q[1] * e[k][1] + q[2] * e[k][2];
       }
       sorted[i] = std::hypot(r.value[0], r.value[1]);
     }
@@ -497,17 +505,17 @@ double solveFrame(
       const Residual& r = residuals[i];
       const Line& line = lines[row[i]];
       const Rotation& a = columns[points[i].column];
-      const double t = timeOf(points[i].column, columns.size());
       const double off = (r.value[0] * r.value[0] + r.value[1] * r.value[1]) / (spread * spread);
       const double weight = 1.0 / (1.0 + off);
       const size_t c = column_index[points[i].column] - 1;
+      const double t = times[c];
       std::array<double, 3> m;  // on the line, then rotated
       for (size_t axis = 0; axis < 3; ++axis) {
         m[axis] = line.origin[axis] + r.along * line.direction[axis];
       }
       const std::array<double, 3> w = {m[0] * a.c - m[1] * a.s, m[0] * a.s + m[1] * a.c, m[2]};
       for (size_t k = 0; k < 2; ++k) {
-        const auto& e = r.across[k];
+        const auto& e = across[row_index[row[i]] - 1][k];
         const std::array<double, 3> n = {e[0] * a.c - e[1] * a.s, e[0] * a.s + e[1] * a.c, e[2]};
         // the derivatives of the residual for the unknowns that change it
         const double of_a = w[1] * n[2] - w[2] * n[1], of_b = w[2] * n[0] - w[0] * n[2];
@@ -578,10 +586,7 @@ double solveFrame(
     }
     for (size_t r = 0; free_rows && r < used_rows.size(); ++r) {
       Line& line = lines[used_rows[r]];
-      const auto d = line.direction;
-      const double level = std::hypot(d[0], d[1]);
-      const std::array<double, 3> e0 = {-d[1] / level, d[0] / level, 0.0};
-      const std::array<double, 3> e1 = {-d[2] * d[0] / level, -d[2] * d[1] / level, level};
+      const auto& [e0, e1] = across[r];
       double norm = 0.0;
       for (size_t axis = 0; axis < 3; ++axis) {
         line.origin[axis] += right[4 * r] * e0[axis] + right[4 * r + 2] * e1[axis];
@@ -639,6 +644,11 @@ bool setFrame(const Frame& frame, V6SpinModel& model) {
 bool findFrame(
     const std::vector<Point>& points, const std::vector<uint32_t>& row, size_t width, size_t height, Frame& frame,
     double& direction) {
+  std::vector<Rotation> steps(width);  // of the turn in the direction +1
+  for (size_t c = 0; c < width; ++c) {
+    const double angle = 2.0 * std::numbers::pi * static_cast<double>(c) / static_cast<double>(width);
+    steps[c] = {std::cos(angle), std::sin(angle)};
+  }
   double best = std::numeric_limits<double>::infinity();
   for (int axis = 0; axis < 3; ++axis) {
     for (const double sign : {1.0, -1.0}) {
@@ -650,8 +660,7 @@ bool findFrame(
         const Point& p = points[i];
         const std::array<double, 3> v = {p.x, p.y, p.z};
         const double x = v[v6SpinCoordinate(axis, 0)], y = v[v6SpinCoordinate(axis, 1)];
-        const double angle = sign * 2.0 * std::numbers::pi * static_cast<double>(p.column) / static_cast<double>(width);
-        const double c = std::cos(angle), s = std::sin(angle);
+        const double c = steps[p.column].c, s = sign * steps[p.column].s;
         // the residual is a . n - b . k
         const double a0 = y * c - x * s, a1 = -(x * c + y * s);
         Sums& sum = sums[row[i]];
@@ -1353,14 +1362,25 @@ bool RefitV6SpinColumns(const V6SpinInput& input, V6SpinModel& model, const V6Ri
     return load(ptr + input.offset[0]) == 0.0f && load(ptr + input.offset[1]) == 0.0f &&
            load(ptr + input.offset[2]) == 0.0f;
   };
+  // the points of a ring grid in the rows in use
+  thread_local std::vector<uint32_t> of_used_rows;
+  if (grid) {
+    const size_t count = grid->row.size() - 4;
+    of_used_rows.resize(count);
+    size_t found = 0;
+    for (size_t i = 0; i < count; ++i) {  // without branches on the row, hard to predict
+      of_used_rows[found] = static_cast<uint32_t>(i);
+      found += rows[static_cast<size_t>(grid->row[i])].used;
+    }
+    of_used_rows.resize(found);
+  }
   // visit(point, row, column) for the points of the rows in use
   const auto visit_points = [&](auto&& visit) {
     if (grid) {
-      const size_t count = grid->row.size() - 4;
-      for (size_t i = 0; i < count; ++i) {
-        const auto r = static_cast<size_t>(grid->row[i]);
-        if (rows[r].used && !is_zero(input.points + i * input.point_step)) {
-          visit(input.points + i * input.point_step, r, static_cast<size_t>(grid->column[i]));
+      for (const uint32_t i : of_used_rows) {
+        const uint8_t* ptr = input.points + i * input.point_step;
+        if (!is_zero(ptr)) {
+          visit(ptr, static_cast<size_t>(grid->row[i]), static_cast<size_t>(grid->column[i]));
         }
       }
       return;
