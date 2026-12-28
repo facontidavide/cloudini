@@ -51,6 +51,48 @@ You can measure the compression ratio and speed on your own data with `mcap_code
 ./build/release/tools/mcap_codec_benchmark my_bag.mcap --mode V6 --zstd
 ```
 
+## Spinning lidars: the lidar model (opt-in)
+
+A spinning lidar fires along fixed directions: every point lies on the line of its beam, turned by the azimuth of its
+column. With the lidar model the encoder fits those lines and azimuths to the clouds of a stream, stores them once per
+message, and then codes one distance per point plus a small correction, where V6 codes x, y and z.
+The decoded cloud is the same as with V6, with the same error bound and the same order of the points.
+
+It is used for clouds that are organized (`height > 1`) or have a field called `ring`, and only on the chunks where it
+comes out clearly smaller. The other chunks and clouds use the predictors of V6. With the option on, every message is
+written as version 7, also those without the model: they too need a reader newer than 1.5.1.
+Size after ZSTD at 1 mm, against the V6 default:
+
+| Sensor | Size against V6 |
+|---|---|
+| Ouster OS0/OS1/OS2, 128 rows (with a `range` field) | 46-60% smaller |
+| Ouster, 32 and 64 rows | 29-47% smaller |
+| nuScenes (Velodyne HDL-32E, `ring` field) | 49% smaller |
+| Hesai with a `ring` field | 47% smaller |
+| Argoverse 2 (two Velodyne VLP-32C in one cloud) | 29% smaller |
+| KITTI, stereo camera (no rows, no `ring`) | the same, within about 2% |
+
+The price is time, mostly on the first cloud of a stream, where the model is fitted: 7 to 45 ms on these sensors,
+once. After that, encoding and decoding an Ouster cloud take up to 15% less time than V6, because there is less left
+for ZSTD; nuScenes takes 1.3 times as long to encode and 1.15 times to decode, and Argoverse 2 2.3 and 1.4 times
+(one pinned core of an i7-13700H).
+Keep one encoder per stream (`Cloudini::PointcloudEncoderCache`), or the model is fitted again for every cloud.
+
+It is off by default, because it writes **wire version 7**, which Cloudini 1.5.1 and earlier cannot read:
+
+```
+./build/release/tools/cloudini_rosbag_converter -c -y --lidar-model -f my_bag.mcap
+./build/release/tools/mcap_codec_benchmark my_bag.mcap --mode V6-lm --zstd
+```
+
+In C++ it is `PointcloudEncoder::setLidarModel(level)` (1: the model; 2: also takes the distances from an integer field
+called `range`, which then costs nothing), in Python `encode(..., lidar_model=2)`, in WebAssembly `cldn_SetLidarModel`.
+The ROS topic converter and the point_cloud_transport plugin do not have the option yet.
+
+The idea of predicting the points of a lidar from a model of its beams comes from
+[Spindle](https://github.com/nightrome/spindle-lidar), which we thank for it. Cloudini fits the model to the clouds
+themselves and keeps the order of the points.
+
 # How it works
 
 The algorithm contains two steps:
@@ -152,3 +194,5 @@ Since 1.4.0, the encoders write the V6 format by default, and decoders from 1.3.
 (they report an unsupported encoding version). If some of your readers are still on those versions, write V5 instead:
 `--encoding-version 5` (rosbag converter), `encoding_version:=5` (topic converter), `cloudini_encoding_version: 5`
 (point_cloud_transport plugin), or `EncodingInfo::version = 5` in C++. Newer decoders read every version.
+
+The lidar model (`--lidar-model`, off by default) writes version 7, which needs a decoder newer than 1.5.1.

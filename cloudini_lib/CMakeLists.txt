@@ -111,6 +111,7 @@ option(CLOUDINI_BUILD_BENCHMARKS "Build benchmarks" ${CLOUDINI_IS_TOP_LEVEL})
 
 # Use SHARED library when building with ament, STATIC otherwise
 SET(CLOUDINI_SRC
+  src/byte_planes.cpp
   src/chunk_writer.cpp
   src/cloudini.cpp
   src/codec_common.cpp
@@ -120,6 +121,7 @@ SET(CLOUDINI_SRC
   src/v4_codec.cpp
   src/v5_codec.cpp
   src/v6_codec.cpp
+  src/v6_spin_model.cpp
   src/varint_block.cpp
 )
 
@@ -147,7 +149,8 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   # (the default of ROS/colcon builds) or of distribution packages:
   target_compile_options(cloudini_lib PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O3>)
   # No fused multiply-add, the default of GCC on every target that has it (64-bit ARM, x86 with -march=native):
-  # RefineResolutionsToData would round differently and could choose other resolutions.
+  # RefineResolutionsToData would round differently and could choose other resolutions, and the encoder of the
+  # lidar model other distances: the bytes would depend on the platform.
   target_compile_options(cloudini_lib PRIVATE -ffp-contract=off)
 endif()
 
@@ -240,6 +243,7 @@ else()
       "_cldn_ConvertCompressedMsgToPointCloud2Msg"
       "_cldn_EncodePointcloudData"
       "_cldn_EncodePointcloudMessage"
+      "_cldn_SetLidarModel"
     )
   set(QUOTED_FUNCTIONS "")
   FOREACH(Item IN LISTS CLD_EXPORTED_FUNCTIONS)
@@ -255,7 +259,7 @@ else()
   target_link_libraries(cloudini_wasm PRIVATE cloudini_lib)
 
   set_target_properties(cloudini_wasm PROPERTIES
-    LINK_FLAGS "-s DISABLE_EXCEPTION_CATCHING -s ASSERTIONS -s EXPORTED_FUNCTIONS=[${CLD_EXPORTED_FUNCTIONS_STR}] -s EXPORTED_RUNTIME_METHODS=['ccall','cwrap','HEAPU8','HEAP8','UTF8ToString'] -s MODULARIZE=1 -s EXPORT_NAME='CloudiniModule' -s INITIAL_MEMORY=67108864 -s MAXIMUM_MEMORY=134217728 -s ALLOW_MEMORY_GROWTH=1 -s TOTAL_STACK=1048576"
+    LINK_FLAGS "-s DISABLE_EXCEPTION_CATCHING -s ASSERTIONS -s EXPORTED_FUNCTIONS=[${CLD_EXPORTED_FUNCTIONS_STR}] -s EXPORTED_RUNTIME_METHODS=['ccall','cwrap','HEAPU8','HEAP8','UTF8ToString'] -s MODULARIZE=1 -s EXPORT_NAME='CloudiniModule' -s INITIAL_MEMORY=67108864 -s MAXIMUM_MEMORY=536870912 -s ALLOW_MEMORY_GROWTH=1 -s TOTAL_STACK=1048576"
   )
 
   # WASM module target used for Foxglove Studio (single file). Web and worker only: with Emscripten 7.0.0 the

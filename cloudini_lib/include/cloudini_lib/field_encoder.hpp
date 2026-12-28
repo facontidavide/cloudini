@@ -307,7 +307,7 @@ inline size_t FieldEncoderFloat_Lossy<FloatType>::encode(const ConstBufferView& 
     return 1;
   }
   const int64_t value = stepsToInt64(std::round(value_real * multiplier_));
-  const int64_t delta = value - prev_value_;
+  const int64_t delta = wrappingDiff(value, prev_value_);
   prev_value_ = value;
   auto count = encodeVarint64(delta, output.data());
   output.trim_front(count);

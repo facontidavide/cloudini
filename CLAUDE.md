@@ -183,6 +183,9 @@ ros2 run cloudini_ros test_direct_publisher --ros-args \
 # floats such as intensity at resolution 1). For readers on 1.3.1 or earlier:
 ./build_release/tools/cloudini_rosbag_converter -c -y --encoding-version 5 -f DATA/my_bag/
 
+# Lidar model for spinning lidars: smaller, wire version 7 (readers newer than 1.5.1)
+./build_release/tools/cloudini_rosbag_converter -c -y --lidar-model -f DATA/my_bag/
+
 # Keep the given resolutions (no refinement)
 ./build_release/tools/cloudini_rosbag_converter -c -y --no-refine -f DATA/my_bag/
 
@@ -230,7 +233,7 @@ Implementation: `cloudini_ros::applyVizLossyPreprocessing` in
 # message of each topic (NaN count, dedup count, FLOAT64 fields quantized)
 ./build_release/tools/mcap_codec_benchmark DATA/my_bag.mcap --explain
 
-# One variant only: --mode V4 | V5 | V6 | V4-viz | V5-viz | V6-viz
+# One variant only: --mode V4 | V5 | V6 | V4-viz | V5-viz | V6-viz | V6-lm (lidar model)
 ./build_release/tools/mcap_codec_benchmark DATA/my_bag.mcap --mode V6 --zstd
 
 # Same per-field profile syntax as the converter (string or file)
@@ -305,6 +308,31 @@ V5 integer sections through `AdaptiveIntSectionsEncoder` in `v5_codec.hpp`);
 tests in `cloudini_lib/test/test_v6.cpp` (including a mutation test of corrupted
 V4/V5/V6 payloads; set `CLOUDINI_FUZZ_ITERATIONS` for longer runs under
 ASan/UBSan). Format reference with measurements: `docs/v6_format.html`.
+
+**Lidar model (wire version 7, opt-in)**: for spinning lidars, organized or with a field `ring`. The encoder fits
+a model of the sensor to the clouds of a stream (a line per row or ring, an azimuth per column, optionally a frame
+other than the sensor's and a motion during the sweep), stores its parameters in the first chunk of every message
+that uses it, and codes one distance per point plus a correction byte per point (escapes as varints) where V6 codes
+x, y, z. Level 2 also takes the distances from an integer field `range`, which then has no section of its own.
+Chunks where the standard V6 predictors are smaller (compared after stage 2) keep them, so a version-7 message can
+hold no model at all. Other fields can be stored as column sections, optionally as byte planes
+(`byte_planes.hpp`). Clouds with rings keep their point order: the column of each point follows from the order of
+the rings. The decoded cloud equals the V6 one. Decoders up to 1.5.1 reject version 7, so it is never the default:
+`PointcloudEncoder::setLidarModel(level)`, `PointcloudEncoderCache::get(info, level)`, `--lidar-model` (rosbag
+converter, level 2), `--mode V6-lm` (`mcap_codec_benchmark`), `cldn_SetLidarModel` (WASM, one setting per module
+instance), `encode(..., lidar_model=...)` (Python). The WASM and Python calls build a new encoder each time, so
+there the model is fitted for every cloud (7 to 45 ms natively on the tested sensors): for offline conversion.
+The topic converter, the point_cloud_transport plugin, the PCL conversion and `SerializeCompressedPointCloud2`
+have no switch for it yet. When the caller compresses the output itself (`compression_opt == NONE`, e.g. MCAP
+chunks), set `EncodingInfo::later_compression` so that the model
+compares sizes after that compression; the rosbag converter does. With `--viz`, the decision to drop points is taken
+with the model on the whole cloud (`VizPreprocessingState::lidar_model`), and the converter starts a new encoder
+for a topic when that decision changes. Inside the code the model is called "spin model". Code:
+`cloudini_lib/src/v6_spin_model.cpp/.hpp` (fit, fixed-point prediction, limits), the spin sections in
+`v6_codec.cpp` (format comment at the top of that file), `byte_planes.cpp`. Tests: `test_v6.cpp`, with 11 frozen
+messages in `cloudini_lib/test/data/v7_*.bin` that pin the format (never regenerate them: a change that breaks one
+needs a new wire version). The encoder gives the same bytes on x86, ARM and WASM: the library is built with
+`-ffp-contract=off`.
 
 ### Debugging with ROS2 CLI
 
@@ -677,7 +705,9 @@ src/
 ├── chunk_writer.cpp          # Chunked output
 ├── v4_codec.cpp              # V4 point-by-point codec
 ├── v5_codec.cpp              # V5 adaptive integer sections
-├── v6_codec.cpp              # V6 residual streams (see docs/v6_format.html)
+├── v6_codec.cpp              # V6 residual streams, and the version-7 sections (see docs/v6_format.html)
+├── v6_spin_model.cpp/.hpp    # Lidar model of version 7: fit and fixed-point prediction
+├── byte_planes.cpp/.hpp      # Varint streams stored as byte planes (version 7)
 ├── varint_block.hpp          # SSE4.1 kernels: 4 varints per step, packed (V5/V6 encoders) and unpacked (decoders)
 ├── varint_block.cpp          # Reader of a whole varint stream, built on them
 ├── simd.hpp                  # CLOUDINI_SSE41 and the intrinsics: SSE4.1, or sse2neon on 64-bit ARM

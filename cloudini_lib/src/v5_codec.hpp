@@ -51,10 +51,11 @@ class AdaptiveIntSectionsEncoder {
   AdaptiveIntSectionsEncoder(const EncodingInfo& info, std::span<const size_t> field_indexes, size_t points_per_chunk);
   ~AdaptiveIntSectionsEncoder();
 
-  // Appends one section per field to `out`; calls before_section() before each one.
+  // Appends one section per field to `out`, except for the fields of the cloud with a flag in `skip_fields` (one per
+  // field of the cloud, or empty); calls before_section() before each one.
   void encodeChunk(
       const uint8_t* points, size_t point_step, size_t count, CompressionOption compression, BufferView& out,
-      const std::function<void()>& before_section);
+      const std::function<void()>& before_section, std::span<const uint8_t> skip_fields = {});
 
   // The next chunk chooses the modes again.
   void resetModes();
@@ -67,8 +68,10 @@ class AdaptiveIntSectionsEncoder {
   std::unique_ptr<Impl> impl_;
 };
 
-// Decodes the adaptive sections of the integer fields of `info` that follow its leading lossy float fields.
+// Decodes the adaptive sections of the integer fields of `info` that follow its leading lossy float fields,
+// except for those with a flag in `skip_fields`, which have none.
 void DecodeAdaptiveIntSections(
-    const EncodingInfo& info, ConstBufferView& input, uint8_t* points, size_t point_step, size_t count);
+    const EncodingInfo& info, ConstBufferView& input, uint8_t* points, size_t point_step, size_t count,
+    std::span<const uint8_t> skip_fields = {});
 
 }  // namespace Cloudini::detail

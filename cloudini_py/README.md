@@ -154,8 +154,12 @@ payload = encoder.encode(points, resolution=0.001, field_resolutions={'intensity
 open("lidar.cldn", "wb").write(payload)
 
 # A 2D array is an organized cloud (height, width). version=5 writes for readers on 1.3.1 or earlier.
+# lidar_model=1 (or 2, with a `range` field) makes clouds of spinning lidars smaller, for readers newer than 1.5.1.
 decoded, header = encoder.decode_data(payload)  # CloudiniEncoder is a CloudiniDecoder too
 ```
+
+Each call of `encode` builds a new encoder, so with `lidar_model` the model is fitted again for every cloud. The fit
+takes 7 to 45 ms per cloud on the tested sensors (native build). Here the option suits offline conversion.
 
 `python cloudini_encoder.py cloudini_wasm.wasm` runs a round-trip self-check. Clouds of a few
 points, whose encoding is larger than their raw size, are not supported.
@@ -300,7 +304,7 @@ pip install -r requirements.txt
 RuntimeError: Failed to allocate memory
 ```
 
-The memory of the WASM module is limited to 128 MB (`MAXIMUM_MEMORY` in `cloudini_lib/CMakeLists.txt`), for the
+The memory of the WASM module is limited to 512 MB (`MAXIMUM_MEMORY` in `cloudini_lib/CMakeLists.txt`), for the
 message and the decoded cloud together. Raise the limit and build the module again, or decode with the C++ library.
 
 ### Decoding failures

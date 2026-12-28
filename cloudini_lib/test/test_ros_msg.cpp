@@ -384,6 +384,33 @@ TEST(Cloudini, VizRemovesDuplicates) {
 }
 
 // With a state, the decision of one cloud holds for the next 15
+// With the lidar model the decision is taken with the model, on the whole cloud
+TEST(Cloudini, VizDecidesWithTheLidarModel) {
+  cloudini_ros::VizPreprocessingState state;
+  state.lidar_model = 2;
+  const auto unique = makeUniquePoints();
+  auto duplicates = makeVizCloud(repeatPoints(unique));
+  cloudini_ros::applyVizLossyPreprocessing(duplicates, &state);
+  EXPECT_EQ(duplicates.width, unique.size());  // the duplicates cost more than they help, also with the model
+
+  state = {};
+  state.lidar_model = 2;
+  const auto original = makeVizCloud(makeFiringGrid(0.25f));
+  auto grid = original;
+  cloudini_ros::applyVizLossyPreprocessing(grid, &state);
+  // whatever it decides for a grid, the cloud is not larger with the model than without the preprocessing
+  const auto with_model = [](const cloudini_ros::RosPointCloud2& cloud) {
+    Cloudini::PointcloudEncoderCache encoder;
+    std::vector<uint8_t> msg;
+    for (int pass = 0; pass < 2; ++pass) {  // the second cloud of the encoder, as in a stream
+      cloudini_ros::convertPointCloud2ToCompressedCloud(
+          cloud, cloudini_ros::toEncodingInfo(cloud), msg, &encoder, /*refine_resolutions=*/true, /*lidar_model=*/2);
+    }
+    return msg.size();
+  };
+  EXPECT_LE(with_model(grid), with_model(original));
+}
+
 TEST(Cloudini, VizStateReusesDecision) {
   const auto grid = makeVizCloud(makeFiringGrid(0.25f));
   const auto unique = makeUniquePoints();
@@ -400,6 +427,24 @@ TEST(Cloudini, VizStateReusesDecision) {
   }
 }
 
+// A cloud without any point to keep says nothing about the next ones: they are not flattened because of it.
+TEST(Cloudini, VizDoesNotDecideOnACloudWithoutPoints) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const auto points = makeFiringGrid(0.25f);
+  const auto grid = makeVizCloud(points, 1000);
+  const auto empty = makeVizCloud(std::vector<VizTestPoint>(points.size(), {nan, nan, nan, 0, 0}), 1000);
+  cloudini_ros::VizPreprocessingState state;
+  for (int i = 0; i < 40; ++i) {
+    const bool no_points = i < 2 || i == 18;  // on the first decision, and on the second one
+    auto cloud = no_points ? empty : grid;
+    cloudini_ros::applyVizLossyPreprocessing(cloud, &state);
+    if (!no_points) {
+      ASSERT_EQ(cloud.width, grid.width) << i;
+      ASSERT_EQ(cloud.height, grid.height) << i;
+    }
+  }
+}
+
 // PointField::count > 1: every element must be encoded, and the decoded message must have the same fields
 TEST(Cloudini, ArrayFieldsRoundTrip) {
   constexpr uint32_t kWidth = 200;
@@ -410,9 +455,9 @@ TEST(Cloudini, ArrayFieldsRoundTrip) {
     FieldType type;
     uint32_t count;
   };
-  const std::vector<Field> fields = {
-      {"x", 0, FieldType::FLOAT32, 1},      {"y", 4, FieldType::FLOAT32, 1},    {"z", 8, FieldType::FLOAT32, 1},
-      {"normal", 12, FieldType::FLOAT32, 3}, {"echo", 24, FieldType::UINT16, 4}, {"tag", 32, FieldType::UINT8, 8}};
+  const std::vector<Field> fields = {{"x", 0, FieldType::FLOAT32, 1},    {"y", 4, FieldType::FLOAT32, 1},
+                                     {"z", 8, FieldType::FLOAT32, 1},    {"normal", 12, FieldType::FLOAT32, 3},
+                                     {"echo", 24, FieldType::UINT16, 4}, {"tag", 32, FieldType::UINT8, 8}};
 
   std::vector<uint8_t> points(kWidth * kPointStep);
   for (uint32_t i = 0; i < kWidth; ++i) {

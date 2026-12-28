@@ -35,6 +35,8 @@
 namespace Cloudini::detail {
 
 constexpr size_t kPointsPerChunk = 32 * 1024;
+// Stands for the index of a field when there is none.
+constexpr size_t kNoField = static_cast<size_t>(-1);
 
 // Scratch array that grows without zero-filling: its contents are always written before they are read,
 // and are not kept when it grows.
@@ -98,6 +100,10 @@ constexpr size_t kThreadScratchBytes = size_t{8} << 20;
 // Test only: false makes the decoders skip their SIMD block paths, so that a test can compare them with the
 // value-by-value ones. Change it only while no decode runs.
 extern bool g_block_decoders;
+// Likewise for the version 7 encoder (the spin model, the column sections and splitVarintPlanes), which writes the same
+// bytes either way.
+extern bool g_block_encoders;
+
 ConstBufferView DecompressChunk(
     CompressionOption compression, ConstBufferView chunk_data, std::vector<uint8_t>& large_buffer,
     size_t max_decompressed_size);

@@ -118,6 +118,7 @@ class CloudiniDecoder:
         self.get_payload_header_as_yaml = exports.get('cldn_GetHeaderAsYAML')
         self.decode_compressed_data = exports.get('cldn_DecodeCompressedData')
         self.encode_data = exports.get('cldn_EncodePointcloudData')  # used by CloudiniEncoder
+        self.set_lidar_model = exports.get('cldn_SetLidarModel')  # likewise; None in modules up to 1.5.1
 
         if not all([self.decode_compressed_msg, self.get_header_as_yaml, self.get_payload_header_as_yaml,
                     self.decode_compressed_data]):

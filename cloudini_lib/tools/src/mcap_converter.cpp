@@ -245,10 +245,10 @@ mcap::Compression toMcapCompression(Cloudini::CompressionOption compression) {
 }
 //------------------------------------------------------
 void McapConverter::setEncodingVersion(int version) {
-  if (version < Cloudini::kMinEncodingVersion || version > Cloudini::kMaxEncodingVersion) {
+  if (version < Cloudini::kMinEncodingVersion || version > Cloudini::kEncodingVersion) {
     throw std::runtime_error(
         "Unsupported encoding version " + std::to_string(version) + " (" +
-        std::to_string(Cloudini::kMinEncodingVersion) + " to " + std::to_string(Cloudini::kMaxEncodingVersion) + ")");
+        std::to_string(Cloudini::kMinEncodingVersion) + " to " + std::to_string(Cloudini::kEncodingVersion) + ")");
   }
   encoding_version_ = static_cast<uint8_t>(version);
 }
@@ -318,7 +318,14 @@ void McapConverter::encodePointClouds(
       auto& viz_state = viz_states[msg.channel->id];
       viz_state.encoding_version = encoding_version_;
       viz_state.refine_resolutions = refine_resolutions_;
+      viz_state.lidar_model = lidar_model_ ? 2 : 0;
+      const bool dropped_before = viz_state.drop_points;
       cloudini_ros::applyVizLossyPreprocessing(pc_info, &viz_state);
+      if (viz_state.drop_points != dropped_before) {
+        // another kind of cloud from here on: the encoder would keep what it chose for the other kind until its
+        // next probe
+        encoders.erase(msg.channel->id);
+      }
     }
 
     auto encoding_info = cloudini_ros::toEncodingInfo(pc_info);
@@ -326,10 +333,12 @@ void McapConverter::encodePointClouds(
     // no need to do ZSTD compression twice
     if (mcap_writer_compression == Cloudini::CompressionOption::ZSTD) {
       encoding_info.compression_opt = Cloudini::CompressionOption::NONE;
+      encoding_info.later_compression = Cloudini::CompressionOption::ZSTD;
     }
 
     cloudini_ros::convertPointCloud2ToCompressedCloud(
-        pc_info, encoding_info, compressed_dds_msg, &encoders[msg.channel->id], refine_resolutions_);
+        pc_info, encoding_info, compressed_dds_msg, &encoders[msg.channel->id], refine_resolutions_,
+        lidar_model_ ? 2 : 0);
 
     // copy pointers to compressed_dds_msg
     new_msg.data = reinterpret_cast<const std::byte*>(compressed_dds_msg.data());

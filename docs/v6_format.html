@@ -381,6 +381,37 @@
     </div>
   </section>
 
+  <section aria-labelledby="v7-title">
+    <h2 id="v7-title">8. Version 7: the lidar model (opt-in)</h2>
+    <p>Version 7 is version 6 with one more geometry mode and two more ways to store a stream. Encoders write it only when asked (<code>PointcloudEncoder::setLidarModel</code>, <code>--lidar-model</code> in the rosbag converter); decoders up to 1.5.1 reject it. The full layout, with every limit that the decoder checks, is the comment at the top of <code>cloudini_lib/src/v6_codec.cpp</code>.</p>
+    <div class="rails">
+      <div class="rail">
+        <h3>Spin geometry mode</h3>
+        <p>For clouds of spinning lidars. The model has a line per row (an origin and a direction) and an azimuth per column; a point is the point at distance <i>d</i> on the line of its row, turned by the azimuth of its column. The chunk stores <i>d</i> for every valid point as one residual stream, then a correction byte per point for the three quantized coordinates (27 values for corrections in [−1, 1]; larger ones are escaped to varints). The prediction is computed in integers only, so every platform decodes the same values.</p>
+      </div>
+      <div class="rail">
+        <h3>Parameters in the message</h3>
+        <p>The first chunk that uses the model carries its parameters: the azimuths (stored values, or a start and a step, with optional residuals), the lines, and optionally a frame other than the sensor's (an axis and a centre) and a motion during the sweep. A message has at most one model, and never depends on an earlier message.</p>
+      </div>
+      <div class="rail">
+        <h3>Rows from the size or from rings</h3>
+        <p>In an organized cloud the row and column of a point follow from its index. In a cloud with a <code>ring</code> field the row is the ring, stored as a stream of the section, and the column advances when the order of the rings wraps. The points keep their order in both cases.</p>
+      </div>
+      <div class="rail">
+        <h3>Linked distance field</h3>
+        <p>When an integer field holds the distances (for example <code>range</code> of the Ouster driver, possibly in steps of several units), the section codes that field and the model takes <i>d</i> from it: the field then has no section of its own.</p>
+      </div>
+      <div class="rail">
+        <h3>Column sections and byte planes</h3>
+        <p>Other fields may be listed for a column section at the end of the chunk: residuals against one of the four predictors, in rows of the lag. A varint stream may be stored as byte planes (all first bytes, then all second bytes, and so on), which stage 2 compresses better when the bytes have different statistics.</p>
+      </div>
+      <div class="rail">
+        <h3>Chosen per chunk, and frozen</h3>
+        <p>A chunk uses the model when its size after stage 2 is at least 10% smaller than with the standard predictors, and a cloud uses it when the total saving also pays for the parameters. The encoder keeps these choices for the next clouds, and compares again from time to time, or when the model no longer describes the clouds. Eleven messages in <code>cloudini_lib/test/data/v7_*.bin</code> pin the format: a decoder must give their recorded output.</p>
+      </div>
+    </div>
+  </section>
+
   <section aria-labelledby="data-title">
     <h2 id="data-title">Appendix A. Datasets</h2>
     <p>All sources are public. Each was converted to a raw PointCloud2 buffer with the layout listed; the charts use the names in the first column. Check each dataset's license on its home page before redistributing.</p>

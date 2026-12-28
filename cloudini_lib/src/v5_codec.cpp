@@ -1292,8 +1292,11 @@ bool AdaptiveIntSectionsEncoder::modesAreStale() const {
 
 void AdaptiveIntSectionsEncoder::encodeChunk(
     const uint8_t* points, size_t point_step, size_t count, CompressionOption compression, BufferView& out,
-    const std::function<void()>& before_section) {
+    const std::function<void()>& before_section, std::span<const uint8_t> skip_fields) {
   auto& adaptive = impl_->fields;
+  const auto skipped = [skip_fields](const V5AdaptiveIntField& field) {
+    return !skip_fields.empty() && skip_fields[field.field_index] != 0;
+  };
   for (auto& field : adaptive) {
     prepareAdaptiveIntFieldForChunk(field, count);
   }
@@ -1303,6 +1306,9 @@ void AdaptiveIntSectionsEncoder::encodeChunk(
     for (size_t block = first; block < last; block += kCommittedBlockPoints) {
       const size_t block_end = std::min(last, block + kCommittedBlockPoints);
       for (auto& field : adaptive) {
+        if (skipped(field)) {
+          continue;
+        }
         if (field.committed) {
           appendCommittedRange(field, points, point_step, block, block_end);
           continue;
@@ -1314,11 +1320,19 @@ void AdaptiveIntSectionsEncoder::encodeChunk(
     }
   };
   // same mode selection as V5: probe the first kAdaptiveModeProbePoints of the first chunk
-  const bool has_uncommitted =
-      std::any_of(adaptive.begin(), adaptive.end(), [](const auto& field) { return !field.committed; });
+  // (a field skipped until now may choose its mode later than the others)
+  std::vector<bool> uncommitted(adaptive.size());
+  for (size_t index = 0; index < adaptive.size(); ++index) {
+    uncommitted[index] = !adaptive[index].committed && !skipped(adaptive[index]);
+  }
+  const bool has_uncommitted = std::find(uncommitted.begin(), uncommitted.end(), true) != uncommitted.end();
   if (has_uncommitted && count > kAdaptiveModeProbePoints) {
     collect_range(0, kAdaptiveModeProbePoints);
-    for (auto& field : adaptive) {
+    for (size_t index = 0; index < adaptive.size(); ++index) {
+      if (!uncommitted[index]) {
+        continue;
+      }
+      auto& field = adaptive[index];
       commitAdaptiveIntMode(field, compression);
       beginCommittedAdaptiveIntSection(field, count);
       appendProbeValuesToCommittedSection(field);
@@ -1329,11 +1343,14 @@ void AdaptiveIntSectionsEncoder::encodeChunk(
   }
   impl_->probed_bytes_per_point.resize(adaptive.size());
   for (size_t index = 0; index < adaptive.size(); ++index) {
+    if (skipped(adaptive[index])) {
+      continue;
+    }
     before_section();
     const size_t before = out.size();
     appendCommittedAdaptiveIntSection(adaptive[index], compression, out);
     const size_t bytes = before - out.size();
-    if (has_uncommitted) {  // the modes were chosen on this chunk
+    if (uncommitted[index]) {  // the mode was chosen on this chunk
       impl_->probed_bytes_per_point[index] =
           static_cast<double>(bytes) / static_cast<double>(std::max<size_t>(count, 1));
     } else if (isStaleSection(bytes, count, impl_->probed_bytes_per_point[index])) {
@@ -1446,7 +1463,8 @@ bool haveSeparateBytes(const std::vector<V5AdaptiveIntField>& fields, size_t poi
 #endif
 
 void DecodeAdaptiveIntSections(
-    const EncodingInfo& info, ConstBufferView& input, uint8_t* points, size_t point_step, size_t count) {
+    const EncodingInfo& info, ConstBufferView& input, uint8_t* points, size_t point_step, size_t count,
+    std::span<const uint8_t> skip_fields) {
   const std::vector<V5AdaptiveIntField> fields = getV5AdaptiveFields(info);
 #if defined(CLOUDINI_SSE41)
   constexpr size_t kMaxFields = 64;  // the test for overlaps is quadratic
@@ -1455,6 +1473,9 @@ void DecodeAdaptiveIntSections(
   DeferredDeltaVarints deferred(points, point_step, count);
 #endif
   for (const auto& field : fields) {
+    if (!skip_fields.empty() && skip_fields[field.field_index] != 0) {
+      continue;
+    }
 #if defined(CLOUDINI_SSE41)
     if (g_block_decoders && deferred.add(field, input)) {
       if (!separate) {

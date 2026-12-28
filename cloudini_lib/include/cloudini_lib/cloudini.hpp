@@ -62,13 +62,15 @@ FieldType FieldTypeFromString(std::string_view str);
 
 namespace detail {
 struct V6EncoderState;
-}
+struct V6DecoderState;
+}  // namespace detail
 
 // Version encoders write by default: 6. Decoders from 1.3.1 and earlier read up to version 5; set
 // EncodingInfo::version = 5 to write for them.
 constexpr const uint8_t kEncodingVersion = 6;
-// Newest version the decoder reads.
-constexpr const uint8_t kMaxEncodingVersion = 6;
+// Newest version the decoder reads. Version 7 is version 6 plus the lidar model: encoders write it only with
+// PointcloudEncoder::setLidarModel, and 6 when they are asked for 7 without it.
+constexpr const uint8_t kMaxEncodingVersion = 7;
 // Oldest version the tools and the ROS nodes offer. PointcloudEncoder also writes versions 2 and 3, for old
 // readers.
 constexpr const uint8_t kMinEncodingVersion = 4;
@@ -105,6 +107,10 @@ struct EncodingInfo {
 #endif
 
   uint8_t version = kEncodingVersion;
+
+  // Encoder only, not in the header: with compression_opt == NONE, the compression that the caller applies to the
+  // output afterwards (e.g. the chunks of an MCAP file). The lidar model then chooses what is smaller after it.
+  CompressionOption later_compression = CompressionOption::NONE;
 
   bool operator==(const EncodingInfo& other) const {
     if (fields.size() != other.fields.size()) {
@@ -228,6 +234,14 @@ class PointcloudEncoder {
   // the EncodingInfo stays; use it to encode clouds of varying size with the same encoder.
   void setCloudSize(uint32_t width, uint32_t height);
 
+  // Opt-in, off (0) for a new encoder: codes the clouds of spinning lidars, organized or with a
+  // field called "ring", with a model of the lidar, fitted to the clouds, when that is smaller. The decoded clouds are
+  // the same. 1: the model gives x, y, z from one distance per point; 2: also takes those distances from an integer
+  // field called "range", which then costs nothing. It needs version 6, and writes version 7, which decoders up
+  // to 1.5.1 do not read. A change of level drops what the encoder learned from the previous clouds: with 0 it is as
+  // new. Not during an encode().
+  void setLidarModel(int level);
+
   ~PointcloudEncoder();
 
  private:
@@ -282,6 +296,9 @@ class PointcloudEncoder {
 class PointcloudEncoderCache {
  public:
   PointcloudEncoder& get(const EncodingInfo& info);
+  // With PointcloudEncoder::setLidarModel(lidar_model). Ask for the same level at every cloud: a change of
+  // level drops what the encoder learned.
+  PointcloudEncoder& get(const EncodingInfo& info, int lidar_model);
 
  private:
   std::unique_ptr<PointcloudEncoder> encoder_;
@@ -315,7 +332,8 @@ class PointcloudDecoder {
   void updateDecoders(const EncodingInfo& info);
 
   void decodeChunk(
-      const EncodingInfo& info, ConstBufferView compressed_data, BufferView& output, size_t expected_points);
+      const EncodingInfo& info, detail::V6DecoderState& v6_state, ConstBufferView compressed_data, BufferView& output,
+      size_t expected_points);
 
   std::vector<std::unique_ptr<FieldDecoder>> decoders_;
   std::vector<uint8_t> decompressed_buffer_;  // stage 2 output of very large chunks only

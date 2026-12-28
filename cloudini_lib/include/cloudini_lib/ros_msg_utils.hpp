@@ -204,17 +204,27 @@ void convertPointCloud2ToCompressedCloud(
     std::vector<uint8_t>& compressed_dds_msg, Cloudini::PointcloudEncoderCache* encoder_cache = nullptr,
     bool refine_resolutions = true);
 
+// The same with PointcloudEncoder::setLidarModel(lidar_model): 0 (off), 1 or 2.
+void convertPointCloud2ToCompressedCloud(
+    const RosPointCloud2& pc_info, const Cloudini::EncodingInfo& encoding_info,
+    std::vector<uint8_t>& compressed_dds_msg, Cloudini::PointcloudEncoderCache* encoder_cache, bool refine_resolutions,
+    int lidar_model);
+
 // Assumining that pc_info contains compressed data, decompress it directly into raw_dds_msg
 void convertCompressedCloudToPointCloud2(const RosPointCloud2& pc_info, std::vector<uint8_t>& pc2_dds_msg);
 
 /**
  * @brief How applyVizLossyPreprocessing treats a stream of clouds (e.g. one topic).
  *
- * Set the first two members to what the encoder will use; the others belong to the preprocessing.
+ * Set the first three members to what the encoder will use; the others belong to the preprocessing.
  */
 struct VizPreprocessingState {
   uint8_t encoding_version = Cloudini::kEncodingVersion;
   bool refine_resolutions = true;  // as in convertPointCloud2ToCompressedCloud
+  // PointcloudEncoder::setLidarModel. With the model the decision encodes each of the two candidates (all points, kept
+  // points) twice, and the whole cloud, not samples: the model is fitted to the grid of the sensor, which a part of the
+  // cloud does not have.
+  int lidar_model = 0;
 
   bool drop_points = true;  // the last decision
   uint32_t clouds = 0;      // clouds that followed a decision; the next one is taken every 16 clouds

@@ -35,7 +35,8 @@ class CloudiniEncoder(CloudiniDecoder):
             raise RuntimeError("cldn_EncodePointcloudData not found in the WASM module")
 
     def encode(self, points: np.ndarray, resolution: float = 0.001,
-               field_resolutions: dict | None = None, version: int = 6) -> bytes:
+               field_resolutions: dict | None = None, version: int = 6,
+               lidar_model: int = 0) -> bytes:
         """
         Encode a point cloud.
 
@@ -47,6 +48,9 @@ class CloudiniEncoder(CloudiniDecoder):
             field_resolutions: per-field resolution overriding the default, e.g. {'intensity': 0.1};
                 None keeps that field lossless.
             version: Cloudini encoding version, 4 to 6; 5 for readers on 1.3.1 or earlier.
+            lidar_model: for spinning lidars, organized clouds or with a field 'ring': 1 codes them with a
+                model of the lidar when that is smaller, 2 also takes the distances from an integer field 'range'.
+                The decoded cloud is the same. Needs version 6; decoders up to 1.5.1 cannot read the result.
 
         Returns:
             The Cloudini payload (bytes).
@@ -57,6 +61,10 @@ class CloudiniEncoder(CloudiniDecoder):
             raise ValueError("points must be a non-empty 1D array, or a 2D array for an organized cloud")
         if version not in (4, 5, 6):
             raise ValueError(f"version must be 4, 5 or 6, not {version}")
+        if lidar_model not in (0, 1, 2) or (lidar_model and version != 6):
+            raise ValueError(f"lidar_model must be 0, 1 or 2, and needs version 6, not {lidar_model} with {version}")
+        if lidar_model and not self.set_lidar_model:
+            raise RuntimeError("cldn_SetLidarModel not found in the WASM module: it is too old for lidar_model")
         height, width = points.shape if points.ndim == 2 else (1, points.shape[0])
         field_resolutions = field_resolutions or {}
         unknown = set(field_resolutions) - set(points.dtype.names)
@@ -84,6 +92,8 @@ class CloudiniEncoder(CloudiniDecoder):
         try:
             self.write_bytes(header_ptr, header)
             self.write_bytes(data_ptr, data)
+            if self.set_lidar_model:
+                self._call(self.set_lidar_model, lidar_model)
             size = self._call(self.encode_data, header_ptr, data_ptr, len(data), output_ptr)
             if size == 0:
                 # ponytail: the export writes at most len(data) bytes; a cloud of a few points can encode larger
@@ -155,6 +165,15 @@ def _self_check(wasm_path: str):
         sent_payload = encoder.encode(sent) if sent.size else b''  # as the C++ library: an empty cloud has none
         received = encoder.decode_message(_compressed_msg(sent, sent_payload))[0]
         assert received.dtype == cloud.dtype and np.array_equal(received['ring'], sent['ring'])
+    row, column = np.mgrid[0:32, 0:1024]  # a spinning lidar
+    scan = np.zeros((32, 1024), dtype=[('x', '<f4'), ('y', '<f4'), ('z', '<f4')])
+    distance, elevation, azimuth = rng.uniform(5, 50, row.shape), 0.01 * (row - 16), -2 * np.pi * column / 1024
+    scan['x'] = distance * np.cos(elevation) * np.cos(azimuth)
+    scan['y'] = distance * np.cos(elevation) * np.sin(azimuth)
+    scan['z'] = distance * np.sin(elevation)
+    plain, modelled = encoder.encode(scan), encoder.encode(scan, lidar_model=1)
+    assert len(modelled) < 0.8 * len(plain) and encoder.encode(scan) == plain  # the level does not stay
+    assert np.array_equal(encoder.decode_data(modelled)[0], encoder.decode_data(plain)[0])
     organized = cloud.reshape(50, 100)
     assert encoder.decode_data(encoder.encode(organized))[0].shape == (n,)  # decoder returns the points, unshaped
     print(f"self-check passed: {cloud.nbytes} bytes -> {len(payload)} bytes ({len(payload) / cloud.nbytes:.1%})")
