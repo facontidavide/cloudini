@@ -4409,6 +4409,26 @@ TEST(V6, EncoderCacheAcrossCloudSizes) {
   EXPECT_EQ(cache.get(v5_info).getEncodingInfo().version, 5);
 }
 
+TEST(V6, EncoderCacheComparesTheLaterCompression) {
+  auto info = makeInfo(ousterFields(0.001f), 64, 1, sizeof(OusterPoint), 6, CompressionOption::NONE);
+  PointcloudEncoderCache cache;
+  for (const auto later : {CompressionOption::NONE, CompressionOption::ZSTD, CompressionOption::LZ4}) {
+    info.later_compression = later;
+    EXPECT_EQ(cache.get(info, 1).getEncodingInfo().later_compression, later);
+  }
+}
+
+TEST(V6, EncoderCacheRejectsVersionsNoDecoderReads) {
+  auto info = makeInfo(ousterFields(0.001f), 64, 1, sizeof(OusterPoint), 6, CompressionOption::NONE);
+  PointcloudEncoderCache cache;
+  cache.get(info);
+  for (const uint8_t version : {0, 1, kMaxEncodingVersion + 1, 255}) {
+    info.version = version;
+    EXPECT_THROW(PointcloudEncoderCache().get(info), std::runtime_error) << int(version);
+    EXPECT_THROW(cache.get(info), std::runtime_error) << int(version);
+  }
+}
+
 TEST(V6, EncoderRejectsVersionsNoDecoderReads) {
   // the version goes into the header as two digits: writing one the decoders reject would only fail downstream
   const auto fields = ousterFields(0.001f);

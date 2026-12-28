@@ -839,10 +839,12 @@ PointcloudEncoder& PointcloudEncoderCache::get(const EncodingInfo& info, int lid
     EncodingInfo resized = info;
     resized.width = current.width;
     resized.height = current.height;
-    // operator== compares fields, sizes and options, not the version, the configuration or the threading.
-    // Version 7 is 6 with the lidar model, which is set below.
-    if (resized == current && std::min<int>(info.version, 6) == std::min<int>(current.version, 6) &&
-        info.encoding_config == current.encoding_config && info.use_threads == current.use_threads) {
+    // operator== compares fields, sizes and options, not the version, the configuration, the later compression or the
+    // threading. Version 7 is 6 with the lidar model, which is set below; the constructor rejects newer ones.
+    if (resized == current && info.version <= kMaxEncodingVersion &&
+        std::min<int>(info.version, 6) == std::min<int>(current.version, 6) &&
+        info.encoding_config == current.encoding_config && info.later_compression == current.later_compression &&
+        info.use_threads == current.use_threads) {
       encoder_->setCloudSize(info.width, info.height);
       encoder_->setLidarModel(lidar_model);
       return *encoder_;

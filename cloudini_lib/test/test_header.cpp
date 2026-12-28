@@ -200,6 +200,16 @@ TEST(Cloudini, Header) {
 
 // The YAML header stores a resolution as text. libc++ (macOS, Emscripten) does not read a subnormal float
 // from a stream, which libstdc++ does: the header must still parse.
+// Callers may initialize it by position: new members go at the end.
+TEST(Cloudini, EncodingInfoByPosition) {
+  using namespace Cloudini;
+  const EncodingInfo info{{}, 25, 4, 12, EncodingOptions::LOSSLESS, "config", CompressionOption::LZ4, false, 5};
+  EXPECT_EQ(info.compression_opt, CompressionOption::LZ4);
+  EXPECT_FALSE(info.use_threads);
+  EXPECT_EQ(info.version, 5);
+  EXPECT_EQ(info.later_compression, CompressionOption::NONE);
+}
+
 TEST(Cloudini, HeaderSubnormalResolution) {
   using namespace Cloudini;
 
