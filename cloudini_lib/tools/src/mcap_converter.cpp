@@ -333,6 +333,7 @@ void McapConverter::encodePointClouds(
     // no need to do ZSTD compression twice
     if (mcap_writer_compression == Cloudini::CompressionOption::ZSTD) {
       encoding_info.compression_opt = Cloudini::CompressionOption::NONE;
+      encoding_info.later_compression = Cloudini::CompressionOption::ZSTD;
     }
 
     cloudini_ros::convertPointCloud2ToCompressedCloud(

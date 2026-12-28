@@ -97,6 +97,10 @@ struct EncodingInfo {
   // the second step is a general purpose compression
   CompressionOption compression_opt = CompressionOption::ZSTD;
 
+  // Encoder only, not in the header: with compression_opt == NONE, the compression that the caller applies to the
+  // output afterwards (e.g. the chunks of an MCAP file). The lidar model then chooses what is smaller after it.
+  CompressionOption later_compression = CompressionOption::NONE;
+
   // When false, compression runs in the calling thread instead of a worker thread.
   // Ignored when compression_opt == NONE. False by default in WebAssembly builds without pthreads, where
   // starting a thread throws.

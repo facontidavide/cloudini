@@ -2663,15 +2663,21 @@ class V6CloudEncoder {
     choice.mask = static_cast<uint8_t>(chunk_mask);
   }
 
+  // The compression that the sizes are compared after: the one of the encoder, else the one the caller applies later.
+  CompressionOption stage2Compression() const {
+    return info_.compression_opt != CompressionOption::NONE ? info_.compression_opt : info_.later_compression;
+  }
+
   // Size of a stream after stage 2.
   size_t compressedSize(std::span<const uint8_t> stream) {
-    if (info_.compression_opt == CompressionOption::NONE) {
+    const CompressionOption stage2 = stage2Compression();
+    if (stage2 == CompressionOption::NONE) {
       return stream.size();
     }
     std::vector<uint8_t>& buffer = state_.scratch->trial;
-    buffer.resize(CompressBound(info_.compression_opt, stream.size()));
+    buffer.resize(CompressBound(stage2, stream.size()));
     BufferView out(buffer.data(), buffer.size());
-    return CompressChunk(info_.compression_opt, ConstBufferView(stream.data(), stream.size()), out);
+    return CompressChunk(stage2, ConstBufferView(stream.data(), stream.size()), out);
   }
 
   // A stream of varints after stage 2, as it is and as byte planes; first_plane is 0 when the planes are not better.
@@ -2689,7 +2695,7 @@ class V6CloudEncoder {
   StoredSizes compareStorage(const uint8_t* stream, size_t size) {
     StoredSizes sizes;
     sizes.plain = compressedSize({stream, size});
-    if (info_.compression_opt == CompressionOption::NONE) {
+    if (stage2Compression() == CompressionOption::NONE) {
       return sizes;
     }
     V6EncoderScratch& scratch = *state_.scratch;
