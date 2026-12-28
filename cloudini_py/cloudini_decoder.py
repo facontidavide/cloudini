@@ -181,6 +181,10 @@ class CloudiniDecoder:
         """Write bytes to WASM memory."""
         self.memory.write(self.store, data, ptr)
 
+    def _zero(self, ptr: int, size: int):
+        """Clear an output buffer: the decoder writes the fields only, not the padding bytes between them."""
+        self.memory.write(self.store, bytes(size), ptr)
+
     def read_bytes(self, ptr: int, size: int) -> bytes:
         """Read bytes from WASM memory."""
         return self.memory.read(self.store, ptr, ptr + size)
@@ -220,6 +224,7 @@ class CloudiniDecoder:
             self.write_bytes(input_ptr, compressed_msg)
 
             self._reserve_output(output_size)
+            self._zero(self.output_ptr, output_size)
 
             # Convert compressed message to PointCloud2 message
             actual_size = self._call(self.decode_compressed_msg, input_ptr, len(compressed_msg), self.output_ptr)
@@ -359,6 +364,7 @@ class CloudiniDecoder:
                 raise RuntimeError("Not a Cloudini payload: cannot read its header")
             size = header['width'] * header['height'] * header['point_step']
             output_ptr = self.allocate(max(size, 1))
+            self._zero(output_ptr, size)
             if self._call(self.decode_compressed_data, input_ptr, len(payload), output_ptr) != size:
                 raise RuntimeError("Failed to decode the Cloudini payload")
             return self.bytes_to_numpy(self.read_bytes(output_ptr, size), header), header
