@@ -1603,11 +1603,10 @@ struct V6SpinStreams {
   bool planes = false;     // d is to be stored as byte planes,
   size_t first_plane = 0;  // and the size of the first one, 0 when it is not
   ScratchArray<uint8_t> spare;
-  size_t misses = 0;              // points whose corrections are not all zero
-  std::vector<int64_t> distance;  // of every point; 0 where it is invalid
-  std::vector<int64_t> field;     // the distances that a field of the cloud gives
-  // block coder: distances with the invalid points filled, and the validity of each point
-  ScratchArray<int32_t> distance32;
+  size_t misses = 0;               // points whose corrections are not all zero
+  std::vector<int64_t> field;      // the distances that a field of the cloud gives
+  ScratchArray<int32_t> distance;  // of every point, below 2^22; any value where it is invalid
+  // block coder: the validity of each point
   ScratchArray<uint8_t> valid8;
   ScratchArray<int32_t> field32;  // `field` for the block coder, -1 for what is not a distance
 
@@ -1717,7 +1716,8 @@ bool codeV6SpinCorrections(
     const V6Geometry& geometry, const uint8_t* points, size_t point_step, const V6ChunkGeometry& chunk, size_t first,
     const V6SpinModel& model, const V6RingGrid* grid, bool linked, V6SpinStreams& streams) {
   const size_t count = chunk.points;
-  streams.distance.assign(count, 0);
+  int32_t* const distance = streams.distance.ensure(count + 4);
+  std::fill_n(distance, count, 0);
   uint8_t* code = streams.data[1].ensure(count);
   uint8_t* escape = streams.data[2].ensure(3 * count * kMaxVarintBytes);
   constexpr uint8_t kNoCorrection = 13;
@@ -1768,7 +1768,7 @@ bool codeV6SpinCorrections(
             v[0], v[1], v[2], static_cast<float>(model.cos[column]), static_cast<float>(model.sin[column]));
         d = static_cast<int64_t>(std::nearbyint(std::min(std::max(along, -limit), limit)));
       }
-      streams.distance[i] = d;
+      distance[i] = static_cast<int32_t>(d);
       const std::array<int64_t, 3> predicted = v6SpinPredict(model, r, column, d);
       const std::array<int64_t, 3> e = {q[0] - predicted[0], q[1] - predicted[1], q[2] - predicted[2]};
       if (std::max({std::llabs(e[0]), std::llabs(e[1]), std::llabs(e[2])}) <= 1) {
@@ -1790,12 +1790,13 @@ bool codeV6SpinCorrections(
 // After codeV6SpinCorrections, with the distances of a field: divides them by the largest divisor of `divisor` that
 // all have, and returns it. A sensor may report its ranges in steps of several units.
 int64_t divideV6SpinDistances(const V6ChunkGeometry& chunk, int64_t divisor, V6SpinStreams& streams) {
+  int32_t* const distance = streams.distance.data();
   for (size_t i = 0; i < chunk.points && divisor != 1; ++i) {
-    divisor = chunk.valid[i] ? std::gcd(divisor, streams.distance[i]) : divisor;
+    divisor = chunk.valid[i] ? std::gcd(divisor, int64_t{distance[i]}) : divisor;
   }
   if (divisor > 1) {
     for (size_t i = 0; i < chunk.points; ++i) {
-      streams.distance[i] /= divisor;  // 0 at the invalid points
+      distance[i] /= static_cast<int32_t>(divisor);  // 0 at the invalid points
     }
   }
   return std::max<int64_t>(divisor, 1);  // 0 when all are 0
@@ -1804,17 +1805,14 @@ int64_t divideV6SpinDistances(const V6ChunkGeometry& chunk, int64_t divisor, V6S
 // The stream of the distances of n points, as a column section codes them. `valid` is null when all are valid; the
 // others get the values that the decoder has there.
 void codeV6SpinDistances(
-    int32_t* distance, const uint8_t* valid, size_t n, V6Predictor predictor, size_t lag, V6SpinStreams& streams) {
+    const uint8_t* valid, size_t n, V6Predictor predictor, size_t lag, V6SpinStreams& streams) {
   streams.size[0] = encodeV7Column(
-      distance, valid, n, predictor, lag, streams.planes, streams.data[0], streams.spare, streams.first_plane);
+      streams.distance.data(), valid, n, predictor, lag, streams.planes, streams.data[0], streams.spare,
+      streams.first_plane);
 }
-
-// The same after codeV6SpinCorrections.
 void codeV6SpinDistances(const V6ChunkGeometry& chunk, V6Predictor predictor, size_t lag, V6SpinStreams& streams) {
-  const size_t count = chunk.points;
-  int32_t* const distance = streams.distance32.ensure(count + 4);
-  std::copy_n(streams.distance.data(), count, distance);  // below 2^22
-  codeV6SpinDistances(distance, chunk.valid.data(), count, predictor, lag, streams);
+  codeV6SpinDistances(
+      chunk.mask == V6MaskKind::None ? nullptr : chunk.valid.data(), chunk.points, predictor, lag, streams);
 }
 
 #if defined(CLOUDINI_SSE41)
@@ -1843,18 +1841,18 @@ struct V6SpinField32 {};
 
 // Block coder of a chunk with the spin model, 4 points per step: quantizes, takes the distances from the integer
 // field `field` of type T (or from the points when T is void), predicts and writes the correction streams in one
-// pass, then the stream of the distances. The same streams as quantizeV6Chunk, codeV6SpinCorrections and
-// codeV6SpinDistances. `mask` is the mask kind that the chunk had before; it becomes the one of this cloud, whose
+// pass. The same as quantizeV6Chunk and codeV6SpinCorrections, but for the distances of the invalid points, and with
+// their validity in streams.valid8 when there are any. `mask` is the mask kind that the chunk had before; it becomes the one of this cloud, whose
 // bits are set in `valid_bits` (zeroed by the caller). False when those functions must code the chunk, or reject
 // it: a value that needs double precision, a point with some but not all axes NaN, another mask kind, a field
 // that is not the distance, or not a multiple of `divisor`.
 template <V6MaskKind M, typename T, bool Rings, bool Moves>
 bool encodeV6SpinBlocks(
     const V6Geometry& geometry, const uint8_t* points, size_t point_step, size_t n, size_t first,
-    const V6SpinModel& model, const V6RingGrid* grid, size_t field, int32_t divisor, V6Predictor predictor, size_t lag,
-    V6SpinStreams& streams, uint8_t* valid_bits, V6MaskKind& mask) {
+    const V6SpinModel& model, const V6RingGrid* grid, size_t field, int32_t divisor, V6SpinStreams& streams,
+    uint8_t* valid_bits, V6MaskKind& mask) {
   constexpr bool kLinked = !std::is_void_v<T>;
-  int32_t* const distance = streams.distance32.ensure(n + 4);
+  int32_t* const distance = streams.distance.ensure(n + 4);
   uint8_t* const valid8 = streams.valid8.ensure(n + 4);
   [[maybe_unused]] const int32_t* const field32 = streams.field32.data();
   uint8_t* code = streams.data[1].ensure(n + 4);
@@ -2087,22 +2085,20 @@ bool encodeV6SpinBlocks(
   streams.misses = misses;
   streams.size[1] = static_cast<size_t>(code - streams.data[1].data());
   streams.size[2] = static_cast<size_t>(escape - streams.data[2].data());
-  codeV6SpinDistances(distance, invalid_points > 0 ? valid8 : nullptr, n, predictor, lag, streams);
   return true;
 }
 
 // encodeV6SpinBlocks for the types known at run time; `field` is null for distances from the points.
 bool encodeV6SpinBlocks(
     const V6Geometry& geometry, const uint8_t* points, size_t point_step, size_t n, size_t first,
-    const V6SpinModel& model, const V6RingGrid* grid, const PointField* field, int32_t divisor, V6Predictor predictor,
-    size_t lag, V6SpinStreams& streams, uint8_t* valid_bits, V6MaskKind& mask) {
+    const V6SpinModel& model, const V6RingGrid* grid, const PointField* field, int32_t divisor, V6SpinStreams& streams,
+    uint8_t* valid_bits, V6MaskKind& mask) {
   auto with_grid = [&]<typename T, bool Rings, bool Moves>(
                        std::type_identity<T>, std::bool_constant<Rings>, std::bool_constant<Moves>) {
     const size_t offset = field ? field->offset : 0;
     return withV6Mask(mask, [&](auto mask_tag) {
       return encodeV6SpinBlocks<decltype(mask_tag)::value, T, Rings, Moves>(
-          geometry, points, point_step, n, first, model, grid, offset, divisor, predictor, lag, streams, valid_bits,
-          mask);
+          geometry, points, point_step, n, first, model, grid, offset, divisor, streams, valid_bits, mask);
     });
   };
   auto with_type = [&]<typename T>(std::type_identity<T> type) {
@@ -2737,6 +2733,26 @@ class V6CloudEncoder {
     }
   }
 
+  // codeV6SpinCorrections for a trial of `model`, by the block coder when it can.
+  bool trySpinCorrections(
+      const uint8_t* points, const V6ChunkGeometry& chunk, size_t first, const V6SpinModel& model, size_t field) {
+    V6EncoderScratch& scratch = *state_.scratch;
+    const bool linked = field != kNoField;
+#if defined(CLOUDINI_SSE41)
+    if (g_block_encoders) {
+      V6MaskKind mask = chunk.mask;
+      scratch.mask_bits.assign((chunk.points + 7) / 8, 0);
+      if (encodeV6SpinBlocks(
+              geometry_, points, info_.point_step, chunk.points, first, model, grid_,
+              linked ? &info_.fields[field] : nullptr, /*divisor=*/1, scratch.spin, scratch.mask_bits.data(), mask)) {
+        return true;
+      }
+    }
+#endif
+    return codeV6SpinCorrections(
+        geometry_, points, info_.point_step, chunk, first, model, grid_, linked, scratch.spin);
+  }
+
   // A model fitted to the cloud: with the distances of the integer field `field`, or from the points when it is
   // kNoField.
   // Then there may be others: with the distances as numbers of range steps of the sensor, and both in another frame.
@@ -2829,9 +2845,11 @@ class V6CloudEncoder {
       std::vector<uint8_t> parameters = serializeV6SpinModel(model, storage);
       double cost = static_cast<double>(compressedSize(parameters));
       for (Probe& probe : probes) {
+        if (cost >= best_cost) {
+          return;  // it only grows
+        }
         spin.field.swap(probe.field);
-        if (codeV6SpinCorrections(
-                geometry_, probe.points, info_.point_step, probe.chunk, probe.first, model, grid_, linked, spin)) {
+        if (trySpinCorrections(probe.points, probe.chunk, probe.first, model, candidate.field)) {
           cost += probe.scale * static_cast<double>(compressedSize(spin.stream(1)) + compressedSize(spin.stream(2)));
         }
         spin.field.swap(probe.field);
@@ -2946,8 +2964,7 @@ class V6CloudEncoder {
           continue;
         }
       }
-      if (!codeV6SpinCorrections(
-              geometry_, points, info_.point_step, chunk, first, candidate.model, grid_, linked, scratch.spin)) {
+      if (!trySpinCorrections(points, chunk, first, candidate.model, candidate.field)) {
         continue;
       }
       if (linked) {
@@ -3057,8 +3074,13 @@ class V6CloudEncoder {
       scratch.mask_bits.assign((n + 7) / 8, 0);
       coded = encodeV6SpinBlocks(
           geometry_, points, info_.point_step, n, first, state_.spin.chosen.model, grid_,
-          linked ? &info_.fields[state_.spin.chosen.field] : nullptr, state_.spin.divisor, header.predictor, header.lag,
-          scratch.spin, scratch.mask_bits.data(), header.mask);
+          linked ? &info_.fields[state_.spin.chosen.field] : nullptr, state_.spin.divisor, scratch.spin,
+          scratch.mask_bits.data(), header.mask);
+      if (coded) {
+        codeV6SpinDistances(
+            header.mask != V6MaskKind::None ? scratch.spin.valid8.data() : nullptr, n, header.predictor, header.lag,
+            scratch.spin);
+      }
     }
 #endif
     if (!coded) {
