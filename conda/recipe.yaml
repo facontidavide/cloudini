@@ -17,7 +17,7 @@ package:
 
 source:
   - url: https://github.com/facontidavide/cloudini/archive/refs/tags/${{ version }}.tar.gz
-    sha256: 87b61b4f563b730fe868cc1c5c9a781cd32f4f87999616070b79b46426cbf949
+    sha256: d12715919fa88ba14e573b716cbcb29327f080b0fba6ecb1cfb724af7ae7033e
   # mcap is a header-only dependency of the CLI and is not packaged for C++ on
   # conda-forge; fetch it here (network is available during the source stage but
   # NOT during the build script) and feed it in via -DMCAP_INCLUDE_DIR below.
