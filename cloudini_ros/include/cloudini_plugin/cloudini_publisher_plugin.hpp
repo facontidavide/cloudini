@@ -51,6 +51,8 @@ class CloudiniPublisher
   double resolution_ = 0.001;
   // 6 (default); 5 for decoders from 1.3.1 and earlier
   int64_t encoding_version_ = Cloudini::kEncodingVersion;
+  // 0 (default): off; 1, 2: the lidar model for spinning lidars, wire version 7 (PointcloudEncoder::setLidarModel)
+  int64_t lidar_model_ = 0;
   // one encoder for the topic (V6 reuses its per-chunk choices between clouds); encodeTyped is const
   mutable std::mutex encoder_mutex_;
   mutable Cloudini::PointcloudEncoderCache encoder_cache_;

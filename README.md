@@ -87,7 +87,8 @@ It is off by default, because it writes **wire version 7**, which Cloudini 1.5.1
 
 In C++ it is `PointcloudEncoder::setLidarModel(level)` (1: the model; 2: also takes the distances from an integer field
 called `range`, which then costs nothing), in Python `encode(..., lidar_model=2)`, in WebAssembly `cldn_SetLidarModel`.
-The ROS topic converter and the point_cloud_transport plugin do not have the option yet.
+In ROS, the point_cloud_transport plugin has the parameter `cloudini_lidar_model` (0, 1 or 2; off by default) for each
+topic; the topic converter does not have the option yet.
 
 The idea of predicting the points of a lidar from a model of its beams comes from
 [Spindle](https://github.com/nightrome/spindle-lidar), which we thank for it. Cloudini fits the model to the clouds

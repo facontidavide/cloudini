@@ -41,6 +41,12 @@ std::string versionError() {
   return "cloudini_encoding_version must be " + std::to_string(Cloudini::kMinEncodingVersion) + " to " +
          std::to_string(Cloudini::kEncodingVersion);
 }
+
+constexpr const char* kLidarModelError = "cloudini_lidar_model must be 0, 1 or 2";
+
+bool validLidarModel(int64_t level) {
+  return level >= 0 && level <= 2;
+}
 }  // namespace
 
 CloudiniPublisher::CloudiniPublisher() {}
@@ -59,6 +65,15 @@ void CloudiniPublisher::declareParameters(const std::string& base_topic) {
   encoding_version_descriptor.description =
       "Cloudini wire version: 6 (default) or 5 (larger, for decoders from 1.3.1 and earlier)";
   declareParam<int64_t>(encoding_version_descriptor.name, encoding_version_, encoding_version_descriptor);
+
+  rcl_interfaces::msg::ParameterDescriptor lidar_model_descriptor;
+  lidar_model_descriptor.name = "cloudini_lidar_model";
+  lidar_model_descriptor.type = rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER;
+  lidar_model_descriptor.description =
+      "Lidar model for spinning lidars (organized clouds or a field 'ring'): 0 off (default), 1 on, 2 also takes "
+      "the distances from an integer field 'range'. Smaller messages, slower to encode; writes wire version 7, "
+      "which needs subscribers newer than 1.5.1. Used with cloudini_encoding_version 6";
+  declareParam<int64_t>(lidar_model_descriptor.name, lidar_model_, lidar_model_descriptor);
   // declareParam drops the descriptor, so a range in it would not be enforced: check the values here
   double resolution = resolution_;
   getParam<double>(encode_resolution_descriptor.name, resolution);
@@ -71,6 +86,15 @@ void CloudiniPublisher::declareParameters(const std::string& base_topic) {
     RCLCPP_ERROR(
         getLogger(), "%s (got %ld), using %ld", versionError().c_str(), static_cast<long>(encoding_version),
         static_cast<long>(encoding_version_));
+  }
+  int64_t lidar_model = lidar_model_;
+  getParam<int64_t>(lidar_model_descriptor.name, lidar_model);
+  if (!validLidarModel(lidar_model)) {
+    RCLCPP_ERROR(
+        getLogger(), "%s (got %ld), using %ld", kLidarModelError, static_cast<long>(lidar_model),
+        static_cast<long>(lidar_model_));
+  } else if (lidar_model > 0 && validVersion(encoding_version) && encoding_version < 6) {
+    RCLCPP_WARN(getLogger(), "cloudini_lidar_model is ignored with cloudini_encoding_version below 6");
   }
 
   // The node calls this for the parameters of all its topics, so it only rejects invalid values: encodeTyped
@@ -89,6 +113,12 @@ void CloudiniPublisher::declareParameters(const std::string& base_topic) {
         if (!validVersion(parameter.as_int())) {
           result.successful = false;
           result.reason = versionError();
+          return result;
+        }
+      } else if (parameter.get_name().find("cloudini_lidar_model") != std::string::npos) {
+        if (!validLidarModel(parameter.as_int())) {
+          result.successful = false;
+          result.reason = kLidarModelError;
           return result;
         }
       }
@@ -110,6 +140,13 @@ CloudiniPublisher::TypedEncodeResult CloudiniPublisher::encodeTyped(const sensor
   if (!getParam<int64_t>("cloudini_encoding_version", encoding_version) || !validVersion(encoding_version)) {
     encoding_version = encoding_version_;
   }
+  int64_t lidar_model = lidar_model_;
+  if (!getParam<int64_t>("cloudini_lidar_model", lidar_model) || !validLidarModel(lidar_model)) {
+    lidar_model = lidar_model_;
+  }
+  if (encoding_version < 6) {
+    lidar_model = 0;  // older versions have no lidar model
+  }
   auto info = Cloudini::ConvertToEncodingInfo(raw, resolution);
   info.version = static_cast<uint8_t>(encoding_version);
   // the encoder takes contiguous points: remove the padding of the rows, if any
@@ -121,7 +158,7 @@ CloudiniPublisher::TypedEncodeResult CloudiniPublisher::encodeTyped(const sensor
   }
   Cloudini::RefineResolutionsToData(info, cloud_data);
   std::lock_guard<std::mutex> lock(encoder_mutex_);
-  Cloudini::PointcloudEncoder& encoder = encoder_cache_.get(info);
+  Cloudini::PointcloudEncoder& encoder = encoder_cache_.get(info, static_cast<int>(lidar_model));
 
   // copy all the fields from the raw point cloud to the compressed one
   point_cloud_interfaces::msg::CompressedPointCloud2 result;

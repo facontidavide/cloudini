@@ -322,7 +322,8 @@ the rings. The decoded cloud equals the V6 one. Decoders up to 1.5.1 reject vers
 converter, level 2), `--mode V6-lm` (`mcap_codec_benchmark`), `cldn_SetLidarModel` (WASM, one setting per module
 instance), `encode(..., lidar_model=...)` (Python). The WASM and Python calls build a new encoder each time, so
 there the model is fitted for every cloud (7 to 45 ms natively on the tested sensors): for offline conversion.
-The topic converter, the point_cloud_transport plugin, the PCL conversion and `SerializeCompressedPointCloud2`
+The point_cloud_transport plugin has the parameter `cloudini_lidar_model` (0, 1, 2 per topic; ignored with
+`cloudini_encoding_version` 5). The topic converter, the PCL conversion and `SerializeCompressedPointCloud2`
 have no switch for it yet. When the caller compresses the output itself (`compression_opt == NONE`, e.g. MCAP
 chunks), set `EncodingInfo::later_compression` so that the model
 compares sizes after that compression; the rosbag converter does. With `--viz`, the decision to drop points is taken
