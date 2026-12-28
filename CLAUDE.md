@@ -856,6 +856,8 @@ A release touches several channels; do them in this order.
    version, `.foxe` URL from the release and its sha256.
 5. Conan Center Index (`recipes/cloudini`): add the version to `config.yml` and `all/conandata.yml`.
 6. conda-forge: recipe from `conda/` (staged-recipes until the feedstock exists).
-7. ROS: `bloom-release --rosdistro <distro> --track <distro> cloudini` for humble, jazzy, kilted, lyrical and
-   rolling (release repo `facontidavide/cloudini-release`). Bloom can stop at interactive prompts (e.g. updating
-   old track actions) that need a TTY, so the maintainer runs it.
+7. ROS: `bloom-release --rosdistro <distro> --track <distro> cloudini` for humble, jazzy, lyrical and rolling
+   (kilted is end-of-life since 2026-12). Humble, jazzy and lyrical use the release repo
+   `facontidavide/cloudini-release` and run with `--non-interactive --no-web`. Rolling uses
+   `ros2-gbp/cloudini-release`, which had no `rolling` track at 1.6.0: bloom then asks questions that need a TTY
+   (`--new-track`), so the maintainer runs it.
