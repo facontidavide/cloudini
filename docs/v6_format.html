@@ -391,7 +391,7 @@
       </div>
       <div class="rail">
         <h3>Parameters in the message</h3>
-        <p>The first chunk that uses the model carries its parameters: the azimuths (stored values, or a start and a step, with optional residuals), the lines, and optionally a frame other than the sensor's (an axis and a centre) and a motion during the sweep. A message never depends on an earlier one.</p>
+        <p>The first chunk that uses the model carries its parameters: the azimuths (stored values, or a start and a step, with optional residuals), the lines, and optionally a frame other than the sensor's (an axis and a centre) and a motion during the sweep. A message has at most one model, and never depends on an earlier message.</p>
       </div>
       <div class="rail">
         <h3>Rows from the size or from rings</h3>
@@ -407,7 +407,7 @@
       </div>
       <div class="rail">
         <h3>Chosen per chunk, and frozen</h3>
-        <p>The encoder compares the model with the standard predictors on every chunk, by the size after stage 2, and keeps the smaller. Eleven messages in <code>cloudini_lib/test/data/v7_*.bin</code> pin the format: a decoder must give their recorded output.</p>
+        <p>A chunk uses the model when its size after stage 2 is at least 10% smaller than with the standard predictors, and a cloud uses it when the total saving also pays for the parameters. The encoder keeps these choices for the next clouds, and compares again from time to time, or when the model no longer describes the clouds. Eleven messages in <code>cloudini_lib/test/data/v7_*.bin</code> pin the format: a decoder must give their recorded output.</p>
       </div>
     </div>
   </section>

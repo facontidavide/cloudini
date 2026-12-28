@@ -158,6 +158,9 @@ open("lidar.cldn", "wb").write(payload)
 decoded, header = encoder.decode_data(payload)  # CloudiniEncoder is a CloudiniDecoder too
 ```
 
+Each call of `encode` builds a new encoder, so with `lidar_model` the model is fitted again for every cloud. The fit
+takes 7 to 45 ms per cloud on the tested sensors (native build). Here the option suits offline conversion.
+
 `python cloudini_encoder.py cloudini_wasm.wasm` runs a round-trip self-check. Clouds of a few
 points, whose encoding is larger than their raw size, are not supported.
 

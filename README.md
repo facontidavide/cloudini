@@ -59,7 +59,9 @@ message, and then codes one distance per point plus a small correction, where V6
 The decoded cloud is the same as with V6, with the same error bound and the same order of the points.
 
 It is used for clouds that are organized (`height > 1`) or have a field called `ring`, and only on the chunks where it
-comes out smaller; every other cloud is coded as V6. Size after ZSTD at 1 mm, against the V6 default:
+comes out clearly smaller. The other chunks and clouds use the predictors of V6. With the option on, every message is
+written as version 7, also those without the model: they too need a reader newer than 1.5.1.
+Size after ZSTD at 1 mm, against the V6 default:
 
 | Sensor | Size against V6 |
 |---|---|
