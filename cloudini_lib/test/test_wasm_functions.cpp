@@ -116,11 +116,13 @@ TEST(WasmFunctions, LidarModelOfTheNextEncodedClouds) {
     EXPECT_EQ(cldn_DecodeCompressedData(address(blob.data()), uint32_t(blob.size()), address(out.data())), bytes);
     return out;
   };
-  const auto plain = encode(6);
+  const auto plain = encode(6), old = encode(5), older = encode(4);
   ASSERT_FALSE(plain.empty());
   ASSERT_EQ(cldn_SetLidarModel(1), 1u);
   const auto modelled = encode(6);
-  EXPECT_TRUE(encode(5).empty());  // not in an older version
+  EXPECT_FALSE(old.empty());
+  EXPECT_EQ(encode(5), old);  // older versions as they were
+  EXPECT_EQ(encode(4), older);
   EXPECT_EQ(cldn_SetLidarModel(3), 0u);
   EXPECT_EQ(encode(6), modelled);
   ASSERT_EQ(cldn_SetLidarModel(0), 1u);

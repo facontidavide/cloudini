@@ -116,8 +116,8 @@ WASM_EXPORT uint32_t cldn_EncodePointcloudData(
 /**
  * @brief The level of the lidar model, for spinning lidars, in all the next calls of cldn_EncodePointcloudMessage,
  * cldn_EncodePointcloudData and cldn_ComputeCompressedSize: 0 (off, the default), 1 or 2. See
- * PointcloudEncoder::setLidarModel. With 1 or 2 the output is version 7, which modules up to 1.5.1 do not decode, and
- * the encoding version must be 6: with an older one these functions return 0.
+ * PointcloudEncoder::setLidarModel. With 1 or 2 the output is version 7, which modules up to 1.5.1 do not decode. It
+ * has no effect on clouds encoded as version 5 or older.
  * @return 1, or 0 when there is no such level: then the level does not change.
  */
 WASM_EXPORT uint32_t cldn_SetLidarModel(uint32_t level);
