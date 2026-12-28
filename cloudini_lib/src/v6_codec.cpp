@@ -1874,8 +1874,7 @@ int64_t divideV6SpinDistances(const V6ChunkGeometry& chunk, int64_t divisor, V6S
 
 // The stream of the distances of n points, as a column section codes them. `valid` is null when all are valid; the
 // others get the values that the decoder has there.
-void codeV6SpinDistances(
-    const uint8_t* valid, size_t n, V6Predictor predictor, size_t lag, V6SpinStreams& streams) {
+void codeV6SpinDistances(const uint8_t* valid, size_t n, V6Predictor predictor, size_t lag, V6SpinStreams& streams) {
   streams.size[0] = encodeV7Column(
       streams.distance.data(), valid, n, predictor, lag, streams.planes, streams.data[0], streams.spare,
       streams.first_plane);
@@ -1912,10 +1911,10 @@ struct V6SpinField32 {};
 // Block coder of a chunk with the spin model, 4 points per step: quantizes, takes the distances from the integer
 // field `field` of type T (or from the points when T is void), predicts and writes the correction streams in one
 // pass. The same as quantizeV6Chunk and codeV6SpinCorrections, but for the distances of the invalid points, and with
-// their validity in streams.valid8 when there are any. `mask` is the mask kind that the chunk had before; it becomes the one of this cloud, whose
-// bits are set in `valid_bits` (zeroed by the caller). False when those functions must code the chunk, or reject
-// it: a value that needs double precision, a point with some but not all axes NaN, another mask kind, a field
-// that is not the distance, or not a multiple of `divisor`.
+// their validity in streams.valid8 when there are any. `mask` is the mask kind that the chunk had before; it becomes
+// the one of this cloud, whose bits are set in `valid_bits` (zeroed by the caller). False when those functions must
+// code the chunk, or reject it: a value that needs double precision, a point with some but not all axes NaN, another
+// mask kind, a field that is not the distance, or not a multiple of `divisor`.
 template <V6MaskKind M, typename T, bool Rings, bool Moves>
 bool encodeV6SpinBlocks(
     const V6Geometry& geometry, const uint8_t* points, size_t point_step, size_t n, size_t first,
@@ -2821,8 +2820,7 @@ class V6CloudEncoder {
       }
     }
 #endif
-    return codeV6SpinCorrections(
-        geometry_, points, info_.point_step, chunk, first, model, grid_, linked, scratch.spin);
+    return codeV6SpinCorrections(geometry_, points, info_.point_step, chunk, first, model, grid_, linked, scratch.spin);
   }
 
   // A model fitted to the cloud: with the distances of the integer field `field`, or from the points when it is
@@ -4362,7 +4360,8 @@ bool decodeV6SpinBlocks(
 
   // `count` points (4, or fewer at the end of a row or of the chunk) from point i, lane k of the block's arrays.
   // `exact`: the floats need double precision.
-  auto decode4 = [&]<bool Escapes>(size_t i, size_t k, size_t count, unsigned valid, bool exact) __attribute__((always_inline)) {
+  auto decode4 = [&]<bool Escapes>(size_t i, size_t k, size_t count, unsigned valid, bool exact)
+      __attribute__((always_inline)) {
     __m128i d = _mm_mullo_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(distance + i)), divisor4);
     const int32_t *cos = model.cos.data() + (Rings ? 0 : column), *sin = model.sin.data() + (Rings ? 0 : column);
     int32_t cos_end[4] = {}, sin_end[4] = {};

@@ -429,8 +429,7 @@ class V6SpinRings4 : V6SpinPredict4 {
     const Rows* rows;
   };
 
-  V6SpinRings4(const V6SpinModel& model, const V6RingGrid& grid)
-      : V6SpinPredict4(model) {
+  V6SpinRings4(const V6SpinModel& model, const V6RingGrid& grid) : V6SpinPredict4(model) {
     cos_sin_.resize(model.cos.size());
     for (size_t c = 0; c < cos_sin_.size(); ++c) {
       cos_sin_[c] = {model.cos[c], model.sin[c]};
@@ -504,8 +503,7 @@ class V6SpinRings4 : V6SpinPredict4 {
     const Slot &a = all[slot[0]], &b = all[slot[1]], &c = all[slot[2]], &d = all[slot[3]];
     Rows rows;
     __m128i direction[4];
-    transpose4(
-        load128(&a.direction), load128(&b.direction), load128(&c.direction), load128(&d.direction), direction);
+    transpose4(load128(&a.direction), load128(&b.direction), load128(&c.direction), load128(&d.direction), direction);
     for (size_t axis = 0; axis < 3; ++axis) {
       rows.direction[axis] = direction[axis];
       rows.direction_odd[axis] = _mm_srli_epi64(direction[axis], 32);

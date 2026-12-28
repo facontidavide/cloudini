@@ -969,6 +969,8 @@ TEST(V6, SpinModelAtItsLimitsThroughTheDecoder) {
         std::vector<uint8_t> codes, distances;
         std::swap(chunk, distances);  // append() writes to `chunk`
         std::vector<uint8_t> escapes;
+        // the largest escaped correction, and the largest one that the block decoder adds in float precision
+        const int64_t escape_limit = scale % 2 == 0 ? (int64_t{1} << 28) - 1 : int64_t{1} << 20;
         int64_t previous = 0;
         std::vector<std::array<int64_t, 3>> corrections(kCount);
         for (size_t i = 0; i < kCount; ++i) {
@@ -979,7 +981,7 @@ TEST(V6, SpinModelAtItsLimitsThroughTheDecoder) {
           if (rng() % 8 == 0) {
             codes.push_back(27);
             for (int64_t& axis : e) {
-              axis = draw((int64_t{1} << 28) - 1);
+              axis = draw(escape_limit);
               uint8_t bytes[10];
               escapes.insert(escapes.end(), bytes, bytes + encodeVarint64(axis, bytes));
             }

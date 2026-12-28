@@ -236,7 +236,8 @@ int chooseScale(
 constexpr size_t kMinRowPoints = 8;
 constexpr int kStepRounds = 5;
 constexpr int kTrims = 5;          // of the points far from a model with a motion
-// A model in another frame leaves out the one in the frame of the cloud when the median point is this much nearer to it.
+// A model in another frame leaves out the one in the frame of the cloud when the median distance of the points to it is
+// below this share of the one to the latter.
 constexpr double kOtherFrameOnly = 0.5;
 constexpr size_t kRefitRows = 32;  // whose points give the azimuths of the next clouds
 
@@ -352,7 +353,8 @@ double findRangeSteps(const std::vector<double>& range, const std::vector<size_t
     std::array<double, 2 * kTries + 1> sums{};
     for (const double d : differences) {
       // the sum of cos(2 pi * candidate * d) for candidates in equal steps: a turn from one to the next
-      const double first = 2.0 * std::numbers::pi * (steps - error) * d, turn = 2.0 * std::numbers::pi * error / kTries * d;
+      const double first = 2.0 * std::numbers::pi * (steps - error) * d,
+                   turn = 2.0 * std::numbers::pi * error / kTries * d;
       double c = std::cos(first), s = std::sin(first);
       const double turn_c = std::cos(turn), turn_s = std::sin(turn);
       for (double& sum : sums) {
