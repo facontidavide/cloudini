@@ -132,8 +132,9 @@ namespace Cloudini::detail {
 //
 // Memory of the decoder: a few bytes can describe all the columns of a spin model (Step), so a model is accepted only
 // when the caller has room for every point of the cloud that is left, and has at most as many columns as the cloud has
-// points (half of that without rings: at least 2 rows). A column takes 8 bytes, and 40 more with a motion: at most 48
-// bytes per point of the cloud. Every other value of the model takes a byte of the message at least.
+// points (half of that without rings: at least 2 rows). A column takes 16 bytes, and 40 more with a motion: at most 56
+// bytes per point of the cloud. What is made again for every chunk depends on the rows, not on the columns. Every other
+// value of the model takes a byte of the message at least.
 //
 // Quantized value q = round(v / resolution): in float precision (as V4) while |q| < 2^22, in double
 // precision beyond. The decoder reconstructs float(double(q) * resolution).
@@ -4172,6 +4173,7 @@ V6SpinModel decodeV6SpinModel(ConstBufferView& input, const EncodingInfo& info, 
         previous = value;
       }
     }
+    setV6SpinCosSin(model);
   } else {
     constexpr int64_t kAny = std::numeric_limits<int64_t>::max();  // of the angles only the low bits count
     columns.start = read(0, kAny);

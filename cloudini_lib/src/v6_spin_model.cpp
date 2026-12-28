@@ -838,6 +838,13 @@ struct MotionAt {
 
 }  // namespace
 
+void setV6SpinCosSin(V6SpinModel& model) {
+  model.cos_sin.resize(model.cos.size());
+  for (size_t c = 0; c < model.cos_sin.size(); ++c) {
+    model.cos_sin[c] = {model.cos[c], model.sin[c]};
+  }
+}
+
 void setV6SpinMotion(V6SpinModel& model) {
   const size_t width = model.has_motion ? model.cos.size() : 0;
   model.motion_columns.resize(width);
@@ -1049,6 +1056,7 @@ bool FitV6SpinModel(
       model = {};
       return false;
     }
+    setV6SpinCosSin(model);
     setV6SpinMotion(model);
     setV6SpinMotionBack(model);
     return true;
@@ -1577,6 +1585,7 @@ void setV6SpinColumns(const V6SpinColumnTable& table, V6SpinModel& model) {
     model.cos[c] = value.cos;
     model.sin[c] = value.sin;
   }
+  setV6SpinCosSin(model);
   setV6SpinMotion(model);
 }
 

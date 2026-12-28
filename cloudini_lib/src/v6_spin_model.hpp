@@ -124,6 +124,10 @@ constexpr int64_t v6SpinTime(size_t column, size_t width) {
          static_cast<int64_t>(width);
 }
 
+struct V6CosSin {  // scaled by 2^24
+  int32_t cos, sin;
+};
+
 struct V6SpinRow {
   std::array<int64_t, 3> origin{};     // scaled by 2^12
   std::array<int64_t, 3> direction{};  // D', scaled by 2^30
@@ -132,6 +136,7 @@ struct V6SpinRow {
 struct V6SpinModel {
   std::vector<int32_t> cos;  // of the azimuth of each column, scaled by 2^24
   std::vector<int32_t> sin;
+  std::vector<V6CosSin> cos_sin;  // both, for V6SpinRings4, see setV6SpinCosSin
   std::vector<V6SpinRow> rows;
   int axis = 0;
   std::array<int64_t, 3> centre{};  // T, scaled by 2^12
@@ -164,6 +169,8 @@ struct V6SpinModel {
   }
 };
 
+// Fills the cos_sin of a model from its cos and sin: after each change of them.
+void setV6SpinCosSin(V6SpinModel& model);
 // Fills the motion_columns of a model from its motion and its azimuths: after each change of them.
 void setV6SpinMotion(V6SpinModel& model);
 // Fills its motion_back, for the encoder: after each change of the motion.
@@ -429,11 +436,9 @@ class V6SpinRings4 : V6SpinPredict4 {
     const Rows* rows;
   };
 
-  V6SpinRings4(const V6SpinModel& model, const V6RingGrid& grid) : V6SpinPredict4(model) {
-    cos_sin_.resize(model.cos.size());
-    for (size_t c = 0; c < cos_sin_.size(); ++c) {
-      cos_sin_[c] = {model.cos[c], model.sin[c]};
-    }
+  // Made for every chunk: its cost depends on the rows only, as a few bytes can describe millions of columns.
+  V6SpinRings4(const V6SpinModel& model, const V6RingGrid& grid)
+      : V6SpinPredict4(model), cos_sin_(model.cos_sin.data()) {
     const size_t height = model.rows.size();
     for (size_t r = 0; r < height; ++r) {
       const V6SpinRow& row = model.rows[grid.places.empty() ? r : static_cast<size_t>(grid.ring_of_slot[r])];
@@ -494,9 +499,6 @@ class V6SpinRings4 : V6SpinPredict4 {
     std::array<int32_t, 4> direction{};
     std::array<int64_t, 4> origin{};
   };
-  struct CosSin {
-    int32_t cos, sin;
-  };
 
   Rows rowsOf(const int32_t* slot) const {
     const Slot* const all = slots_.data();
@@ -519,7 +521,7 @@ class V6SpinRings4 : V6SpinPredict4 {
     return rows;
   }
 
-  std::vector<CosSin> cos_sin_;  // of the columns
+  const V6CosSin* cos_sin_;  // of the columns, in the model
   std::vector<Slot> slots_;
   std::vector<Rows> neighbours_;  // by the first slot
 };
@@ -549,14 +551,12 @@ struct V6SpinStorage {
   int direction_shift = 0;
 };
 
-// cos and sin, scaled by 2^24, of an angle in 2^-32 turns, by linear interpolation in a table (off by up to 3e-7):
+// Those of an angle in 2^-32 turns, by linear interpolation in a table (off by up to 3e-7):
 // integers, the same on every platform.
-struct V6CosSin {
-  int32_t cos, sin;
-};
 V6CosSin v6CosSin(uint32_t angle);
 
-// The columns of `model` (its width is the size of `cos`) from a table that is not CosSin, and its motion_columns.
+// The columns of `model` (its width is the size of `cos`) from a table that is not CosSin, with its cos_sin and
+// motion_columns.
 void setV6SpinColumns(const V6SpinColumnTable& table, V6SpinModel& model);
 
 // The tables with a constant step nearest to the columns of a model, one for each of `shifts`: with the residuals in
@@ -592,7 +592,7 @@ bool FitV6SpinModel(
 // rows of `model`: a sensor that does not lock its rotation, or that moves, has others in every cloud. Much faster than
 // a fit. False when the cloud has no usable points; the model is then not usable either. `grid` tells where the points
 // are when they are not stored row by row. The x, y, z of `input` are those of the model, see v6SpinCoordinate. The
-// motion_columns are left to setV6SpinColumns, which the caller needs for the azimuths as they are stored.
+// cos_sin and motion_columns are left to setV6SpinColumns, which the caller needs for the azimuths as they are stored.
 bool RefitV6SpinColumns(const V6SpinInput& input, V6SpinModel& model, const V6RingGrid* grid = nullptr);
 
 }  // namespace Cloudini::detail
