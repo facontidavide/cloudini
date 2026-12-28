@@ -2007,11 +2007,9 @@ bool encodeV6SpinBlocks(
   V6SpinMotionLookup motions(model);
   if constexpr (Rings) {
     const V6SpinRings4 rings(model, *grid);
-    std::vector<float> projection[4];
+    std::vector<V6SpinProjection> projections;  // by slot
     for (size_t r = 0; r < grid->height; ++r) {
-      const V6SpinProjection row(model, grid->places.empty() ? r : static_cast<size_t>(grid->ring_of_slot[r]));
-      projection[0].push_back(row.x), projection[1].push_back(row.y), projection[2].push_back(row.z);
-      projection[3].push_back(row.offset);
+      projections.emplace_back(model, grid->places.empty() ? r : static_cast<size_t>(grid->ring_of_slot[r]));
     }
     for (size_t i = 0; i < n; i += 4) {
       const size_t count = std::min<size_t>(4, n - i);
@@ -2025,14 +2023,16 @@ bool encodeV6SpinBlocks(
       }
       V6SpinRings4::Rows other;
       const V6SpinRings4::Points at = rings.locate(rows, columns, other);
-      const auto of_rows = [&](size_t k) {
-        const float* const table = projection[k].data();
-        return at.neighbours ? _mm_loadu_ps(table + at.first_slot)
-                             : _mm_setr_ps(table[rows[0]], table[rows[1]], table[rows[2]], table[rows[3]]);
-      };
       const auto along = [&](__m128 x, __m128 y, __m128 z) {
+        static_assert(sizeof(V6SpinProjection) == 4 * sizeof(float));
+        const V6SpinProjection* const table = projections.data();
+        __m128 of_rows[4];  // x, y, z and offset
+        for (size_t k = 0; k < 4; ++k) {
+          of_rows[k] = _mm_loadu_ps(reinterpret_cast<const float*>(table + rows[k]));
+        }
+        _MM_TRANSPOSE4_PS(of_rows[0], of_rows[1], of_rows[2], of_rows[3]);
         return V6SpinProjection::along(
-            x, y, z, _mm_cvtepi32_ps(at.cos), _mm_cvtepi32_ps(at.sin), of_rows(0), of_rows(1), of_rows(2), of_rows(3));
+            x, y, z, _mm_cvtepi32_ps(at.cos), _mm_cvtepi32_ps(at.sin), of_rows[0], of_rows[1], of_rows[2], of_rows[3]);
       };
       const V6SpinMotion4* const motion = Moves ? &motions.at(columns) : nullptr;
       const auto predict = [&](__m128i d, __m128i(&out)[3]) { rings.predict<Moves>(at, d, out, motion); };

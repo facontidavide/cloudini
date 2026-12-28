@@ -245,6 +245,18 @@ struct V6RingGrid {
 std::vector<int32_t> findRingPlaces(std::span<const int32_t> rings, size_t height);
 
 #if defined(CLOUDINI_SSE41)
+CLOUDINI_FORCE_INLINE __m128i load128(const void* p) {
+  return _mm_loadu_si128(static_cast<const __m128i*>(p));
+}
+
+// Four vectors of 4 lanes, as the 4 vectors of their lanes 0, 1, 2 and 3.
+CLOUDINI_FORCE_INLINE void transpose4(__m128i a, __m128i b, __m128i c, __m128i d, __m128i (&out)[4]) {
+  const __m128i ab = _mm_unpacklo_epi32(a, b), ab_high = _mm_unpackhi_epi32(a, b);
+  const __m128i cd = _mm_unpacklo_epi32(c, d), cd_high = _mm_unpackhi_epi32(c, d);
+  out[0] = _mm_unpacklo_epi64(ab, cd), out[1] = _mm_unpackhi_epi64(ab, cd);
+  out[2] = _mm_unpacklo_epi64(ab_high, cd_high), out[3] = _mm_unpackhi_epi64(ab_high, cd_high);
+}
+
 // The V6SpinMotionColumns of 4 points.
 struct V6SpinMotion4 {
   __m128i x_of_z, y_of_z, z_of_x, z_of_y;
@@ -254,21 +266,25 @@ struct V6SpinMotion4 {
   void set(const V6SpinMotionColumn* columns, const V6SpinMotionBack* backs, const int32_t* column) {
     const V6SpinMotionColumn* const m[4] = {
         columns + column[0], columns + column[1], columns + column[2], columns + column[3]};
-    const auto lanes = [&m](auto member) {
-      return _mm_setr_epi32(m[0]->*member, m[1]->*member, m[2]->*member, m[3]->*member);
-    };
-    x_of_z = lanes(&V6SpinMotionColumn::x_of_z), y_of_z = lanes(&V6SpinMotionColumn::y_of_z);
-    z_of_x = lanes(&V6SpinMotionColumn::z_of_x), z_of_y = lanes(&V6SpinMotionColumn::z_of_y);
-    for (size_t axis = 0; axis < 3; ++axis) {
-      shift_even[axis] = _mm_set_epi64x(m[2]->shift[axis], m[0]->shift[axis]);
-      shift_odd[axis] = _mm_set_epi64x(m[3]->shift[axis], m[1]->shift[axis]);
+    static_assert(offsetof(V6SpinMotionColumn, z_of_y) == 3 * sizeof(int32_t));
+    __m128i factors[4];
+    transpose4(load128(m[0]), load128(m[1]), load128(m[2]), load128(m[3]), factors);
+    x_of_z = factors[0], y_of_z = factors[1], z_of_x = factors[2], z_of_y = factors[3];
+    __m128i xy[4], z[4];
+    for (size_t k = 0; k < 4; ++k) {
+      xy[k] = load128(m[k]->shift.data());
+      z[k] = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&m[k]->shift[2]));
     }
+    shift_even[0] = _mm_unpacklo_epi64(xy[0], xy[2]), shift_odd[0] = _mm_unpacklo_epi64(xy[1], xy[3]);
+    shift_even[1] = _mm_unpackhi_epi64(xy[0], xy[2]), shift_odd[1] = _mm_unpackhi_epi64(xy[1], xy[3]);
+    shift_even[2] = _mm_unpacklo_epi64(z[0], z[2]), shift_odd[2] = _mm_unpacklo_epi64(z[1], z[3]);
     if (backs) {
+      static_assert(offsetof(V6SpinMotionBack, a) == 3 * sizeof(float));
       const V6SpinMotionBack &p = backs[column[0]], &q = backs[column[1]], &r = backs[column[2]], &s = backs[column[3]];
-      a = _mm_setr_ps(p.a, q.a, r.a, s.a), b = _mm_setr_ps(p.b, q.b, r.b, s.b);
-      for (size_t axis = 0; axis < 3; ++axis) {
-        back_shift[axis] = _mm_setr_ps(p.shift[axis], q.shift[axis], r.shift[axis], s.shift[axis]);
-      }
+      back_shift[0] = _mm_loadu_ps(p.shift.data()), back_shift[1] = _mm_loadu_ps(q.shift.data());
+      back_shift[2] = _mm_loadu_ps(r.shift.data()), a = _mm_loadu_ps(s.shift.data());
+      _MM_TRANSPOSE4_PS(back_shift[0], back_shift[1], back_shift[2], a);
+      b = _mm_setr_ps(p.b, q.b, r.b, s.b);
     }
   }
 
@@ -406,18 +422,21 @@ class V6SpinRings4 : V6SpinPredict4 {
   struct Points {  // where 4 points are
     __m128i cos, sin;
     const Rows* rows;
-    bool neighbours;  // in the tables of the rows, the first of them at first_slot
-    size_t first_slot;
   };
 
   V6SpinRings4(const V6SpinModel& model, const V6RingGrid& grid)
-      : V6SpinPredict4(model), cos_(model.cos.data()), sin_(model.sin.data()) {
+      : V6SpinPredict4(model) {
+    cos_sin_.resize(model.cos.size());
+    for (size_t c = 0; c < cos_sin_.size(); ++c) {
+      cos_sin_[c] = {model.cos[c], model.sin[c]};
+    }
     const size_t height = model.rows.size();
     for (size_t r = 0; r < height; ++r) {
       const V6SpinRow& row = model.rows[grid.places.empty() ? r : static_cast<size_t>(grid.ring_of_slot[r])];
+      Slot& slot = slots_.emplace_back();
       for (size_t axis = 0; axis < 3; ++axis) {
-        direction_[axis].push_back(static_cast<int32_t>(row.direction[axis]));
-        origin_[axis].push_back(v6SpinRoundedOrigin(row.origin[axis], model.fraction, model.scale));
+        slot.direction[axis] = static_cast<int32_t>(row.direction[axis]);
+        slot.origin[axis] = v6SpinRoundedOrigin(row.origin[axis], model.fraction, model.scale);
       }
     }
     for (int32_t r = 0; r + 4 <= static_cast<int32_t>(height); ++r) {
@@ -436,17 +455,20 @@ class V6SpinRings4 : V6SpinPredict4 {
     // slots less 0, 1, 2, 3 and columns: the same in all lanes
     const __m128i differ = _mm_or_si128(
         _mm_xor_si128(steps, _mm_shuffle_epi32(steps, 0)), _mm_xor_si128(columns, _mm_shuffle_epi32(columns, 0)));
-    at.neighbours = _mm_testz_si128(differ, differ) != 0;
-    at.first_slot = static_cast<size_t>(slot[0]);
-    if (at.neighbours) {
-      at.rows = &neighbours_[at.first_slot];
-      at.cos = _mm_set1_epi32(cos_[column[0]]);
-      at.sin = _mm_set1_epi32(sin_[column[0]]);
+    if (_mm_testz_si128(differ, differ)) {  // neighbours in a column
+      at.rows = &neighbours_[static_cast<size_t>(slot[0])];
+      at.cos = _mm_set1_epi32(cos_sin_[static_cast<size_t>(column[0])].cos);
+      at.sin = _mm_set1_epi32(cos_sin_[static_cast<size_t>(column[0])].sin);
     } else {
       other = rowsOf(slot);
       at.rows = &other;
-      at.cos = _mm_setr_epi32(cos_[column[0]], cos_[column[1]], cos_[column[2]], cos_[column[3]]);
-      at.sin = _mm_setr_epi32(sin_[column[0]], sin_[column[1]], sin_[column[2]], sin_[column[3]]);
+      const auto pair = [&](size_t k) {
+        return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&cos_sin_[static_cast<size_t>(column[k])]));
+      };
+      const __m128 low = _mm_castsi128_ps(_mm_unpacklo_epi64(pair(0), pair(1)));
+      const __m128 high = _mm_castsi128_ps(_mm_unpacklo_epi64(pair(2), pair(3)));
+      at.cos = _mm_castps_si128(_mm_shuffle_ps(low, high, _MM_SHUFFLE(2, 0, 2, 0)));
+      at.sin = _mm_castps_si128(_mm_shuffle_ps(low, high, _MM_SHUFFLE(3, 1, 3, 1)));
     }
     return at;
   }
@@ -464,24 +486,38 @@ class V6SpinRings4 : V6SpinPredict4 {
   }
 
  private:
+  struct Slot {  // the parameters of a row, as Rows has them
+    std::array<int32_t, 4> direction{};
+    std::array<int64_t, 4> origin{};
+  };
+  struct CosSin {
+    int32_t cos, sin;
+  };
+
   Rows rowsOf(const int32_t* slot) const {
+    const Slot* const all = slots_.data();
+    const Slot &a = all[slot[0]], &b = all[slot[1]], &c = all[slot[2]], &d = all[slot[3]];
     Rows rows;
+    __m128i direction[4];
+    transpose4(
+        load128(&a.direction), load128(&b.direction), load128(&c.direction), load128(&d.direction), direction);
     for (size_t axis = 0; axis < 3; ++axis) {
-      const int32_t* const direction = direction_[axis].data();
-      const int64_t* const origin = origin_[axis].data();
-      rows.direction[axis] =
-          _mm_setr_epi32(direction[slot[0]], direction[slot[1]], direction[slot[2]], direction[slot[3]]);
-      rows.direction_odd[axis] = _mm_srli_epi64(rows.direction[axis], 32);
-      rows.origin_even[axis] = _mm_set_epi64x(origin[slot[2]], origin[slot[0]]);
-      rows.origin_odd[axis] = _mm_set_epi64x(origin[slot[3]], origin[slot[1]]);
+      rows.direction[axis] = direction[axis];
+      rows.direction_odd[axis] = _mm_srli_epi64(direction[axis], 32);
     }
+    const auto origins = [](const Slot& first, const Slot& second, __m128i(&out)[3]) {
+      const __m128i first_xy = load128(&first.origin[0]), second_xy = load128(&second.origin[0]);
+      out[0] = _mm_unpacklo_epi64(first_xy, second_xy);
+      out[1] = _mm_unpackhi_epi64(first_xy, second_xy);
+      out[2] = _mm_unpacklo_epi64(load128(&first.origin[2]), load128(&second.origin[2]));
+    };
+    origins(a, c, rows.origin_even);
+    origins(b, d, rows.origin_odd);
     return rows;
   }
 
-  const int32_t* cos_;
-  const int32_t* sin_;
-  std::vector<int32_t> direction_[3];
-  std::vector<int64_t> origin_[3];
+  std::vector<CosSin> cos_sin_;  // of the columns
+  std::vector<Slot> slots_;
   std::vector<Rows> neighbours_;  // by the first slot
 };
 #endif
