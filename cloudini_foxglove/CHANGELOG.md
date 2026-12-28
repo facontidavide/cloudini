@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.6.0] - 2026-12-28
+
+Follows Cloudini 1.6.0.
+
+### Added
+
+- Decodes wire version 7 (the opt-in lidar model for spinning lidars).
+
+### Changed
+
+- Faster decoding (Cloudini 1.6.0); the React packages are updated together.
+
 ## [1.5.1] - 2026-11-26
 
 Follows Cloudini 1.5.1. No changes to the extension.

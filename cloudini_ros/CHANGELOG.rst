@@ -2,6 +2,21 @@
 Changelog for package cloudini_ros
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.6.0 (2026-12-28)
+------------------
+* feat: parameter ``cloudini_lidar_model`` of the point_cloud_transport plugin (0, 1 or 2 per topic; off by
+  default): the lidar model of cloudini_lib 1.6.0 for spinning lidars
+  (`#223 <https://github.com/facontidavide/cloudini/issues/223>`_). It writes wire version 7, which subscribers on
+  1.5.1 or earlier cannot decode. The topic converter does not have the option yet.
+* fix: plugin parameters of one topic changed all the topics of the node (`#189 <https://github.com/facontidavide/cloudini/issues/189>`_)
+* fix: the plugins report errors instead of ending the process, and decode empty clouds (`#192 <https://github.com/facontidavide/cloudini/issues/192>`_)
+* fix: the publisher plugin did not set ``CompressedPointCloud2::format`` (`#190 <https://github.com/facontidavide/cloudini/issues/190>`_)
+* fix: use after free when a cloud outlives ``CloudiniSubscriberPCL`` (`#194 <https://github.com/facontidavide/cloudini/issues/194>`_)
+* fix: ``CloudiniSubscriberPCL`` lost header and ``is_dense``, and dropped empty clouds (`#193 <https://github.com/facontidavide/cloudini/issues/193>`_)
+* fix: the topic converter ended on a message that it could not convert (`#195 <https://github.com/facontidavide/cloudini/issues/195>`_)
+* fix: encode all the elements of the fields with ``count > 1`` (`#204 <https://github.com/facontidavide/cloudini/issues/204>`_); remove the row padding of
+  PointCloud2 before encoding (`#196 <https://github.com/facontidavide/cloudini/issues/196>`_)
+
 1.5.1 (2026-11-26)
 ------------------
 * No changes in cloudini_ros; released with cloudini_lib 1.5.1, whose changes are in the WebAssembly API only.

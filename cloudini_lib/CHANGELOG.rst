@@ -2,6 +2,54 @@
 Changelog for package cloudini_lib
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.6.0 (2026-12-28)
+------------------
+* feat: lidar model, an opt-in predictor for spinning lidars, wire version 7 (`#223 <https://github.com/facontidavide/cloudini/issues/223>`_)
+
+  * For clouds that are organized or have a ``ring`` field, the encoder fits a model of the sensor (a line
+    per row or ring, an azimuth per column) and codes one distance per point where V6 codes x, y and z.
+    The decoded cloud, the error bound and the order of the points are the same as with V6. After ZSTD at
+    1 mm the output is 29-60% smaller than V6 on Ouster, Velodyne and Hesai clouds; clouds without rows or
+    rings stay as they are.
+  * Off by default: with it every message is version 7, which Cloudini 1.5.1 and earlier cannot read.
+    Without it the output is version 6, as before.
+  * Switches: ``PointcloudEncoder::setLidarModel``, ``PointcloudEncoderCache::get(info, level)``,
+    ``--lidar-model`` (rosbag converter), ``--mode V6-lm`` (``mcap_codec_benchmark``),
+    ``cldn_SetLidarModel`` (WebAssembly), ``encode(..., lidar_model=...)`` (Python).
+  * The model is fitted on the first cloud of a stream (7 to 45 ms on the tested sensors): keep one
+    encoder per stream. The WebAssembly and Python calls fit it for every cloud.
+  * ``EncodingInfo::later_compression``: with ``compression_opt == NONE``, the compression that the caller
+    applies afterwards (e.g. MCAP chunks). It is the last member of ``EncodingInfo``.
+  * The idea of predicting the points from a model of the beams comes from
+    `Spindle <https://github.com/nightrome/spindle-lidar>`_.
+* perf: faster V6 and V5 encode and decode, with the same bytes (`#222 <https://github.com/facontidavide/cloudini/issues/222>`_)
+
+  * Block coders for the integer sections, varint packing by table, Gorilla records.
+  * 64-bit ARM runs the SSE4.1 code paths through sse2neon (``CLOUDINI_ARM_SIMD``, on by default).
+  * ``--viz`` drops NaN and duplicate points only when that makes the encoded cloud smaller: on complete
+    grids it used to grow the output (nuScenes: +27%).
+* feat(tools): the rosbag converter converts split bags (`#213 <https://github.com/facontidavide/cloudini/issues/213>`_), and ``mcap_header_inspector``
+  prints the header of every topic (`#212 <https://github.com/facontidavide/cloudini/issues/212>`_)
+* fix: encode all the elements of the fields with ``count > 1`` (`#204 <https://github.com/facontidavide/cloudini/issues/204>`_)
+* fix: remove the row padding of PointCloud2 before encoding (`#196 <https://github.com/facontidavide/cloudini/issues/196>`_)
+* fix(pcl): 64-bit integer fields (`#197 <https://github.com/facontidavide/cloudini/issues/197>`_); ``PCLPointCloudEncode``/``Decode`` for
+  ``pcl::PointCloud<PointT>`` (`#211 <https://github.com/facontidavide/cloudini/issues/211>`_)
+* fix(tools): the rosbag converter
+
+  * keeps the attachments of the MCAP file (`#198 <https://github.com/facontidavide/cloudini/issues/198>`_)
+  * decodes bags that also have topics compressed by other plugins (`#199 <https://github.com/facontidavide/cloudini/issues/199>`_)
+  * rejects resolutions that cannot be decoded (`#209 <https://github.com/facontidavide/cloudini/issues/209>`_) and an output that is the input file
+    (`#206 <https://github.com/facontidavide/cloudini/issues/206>`_)
+  * no longer aborts on channels without schema (`#191 <https://github.com/facontidavide/cloudini/issues/191>`_) or a filename without directory
+    (`#205 <https://github.com/facontidavide/cloudini/issues/205>`_)
+* fix(tools): wrong options are reported instead of aborting (`#214 <https://github.com/facontidavide/cloudini/issues/214>`_), as are the parts of an MCAP
+  file that cannot be read (`#208 <https://github.com/facontidavide/cloudini/issues/208>`_)
+* fix(tools): ``mcap_cutter`` dropped the QoS of the topics (`#210 <https://github.com/facontidavide/cloudini/issues/210>`_);
+  ``pcd_to_cloudini_converter`` ignored three of its options (`#207 <https://github.com/facontidavide/cloudini/issues/207>`_)
+* fix(py): ``decode_message()`` with clouds larger than 32 MB and empty clouds (`#200 <https://github.com/facontidavide/cloudini/issues/200>`_); INT64 and
+  UINT64 fields (`#201 <https://github.com/facontidavide/cloudini/issues/201>`_); ``decode_mcap.py`` on MCAP files without summary or statistics
+  (`#202 <https://github.com/facontidavide/cloudini/issues/202>`_); decoded clouds had leftover bytes in the padding between fields
+
 1.5.1 (2026-11-26)
 ------------------
 * feat(wasm): ``cldn_GetDataInfo`` and ``cldn_GetDecodedDataSize`` read the header of a bare Cloudini
