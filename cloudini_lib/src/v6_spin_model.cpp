@@ -787,6 +787,9 @@ bool fitFrame(
         best = moving;
         frame = found;
       }
+      if (best <= 1.0) {
+        return true;
+      }
     }
   }
   if (has_model) {
