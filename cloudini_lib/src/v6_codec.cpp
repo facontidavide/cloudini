@@ -100,8 +100,8 @@ namespace Cloudini::detail {
 //   column sections    (version 7) one per listed field, in any order: u8 index of the field, u8 coding
 //                        (the kColumn* constants), then a varint per coded point, the residual of the value (an integer
 //                        of 16 or 32 bits, or the quantized float) against the predictor, modulo 2^32. The coded points
-//                        are all, or with kColumnValidOnly those that the mask of the chunk has as valid: the field is 0
-//                        at the others.
+//                        are all, or with kColumnValidOnly those that the mask of the chunk has as valid: the field is
+//                        0 at the others.
 //
 // Predictors of the columns: as for x, y, z, with the lag K of the geometry header (0 with raw geometry, which leaves
 // Previous and SecondOrder), but Median works in rows of K values, see v7MedianRows. A point that is not coded has, for
@@ -112,8 +112,8 @@ namespace Cloudini::detail {
 // be these.
 //
 // The decoder rejects a message with a reserved bit or value, or with a number beyond the limits in v6_spin_model.hpp.
-// In version 7 also: a second model, chunks with rows from the rings and from the size of the cloud, validity bits after
-// the last point of a chunk, and kColumnValidOnly in a chunk without a mask.
+// In version 7 also: a second model, chunks with rows from the rings and from the size of the cloud, validity bits
+// after the last point of a chunk, and kColumnValidOnly in a chunk without a mask.
 //
 // The prediction of the spin model, in integers: >> rounds down, / towards 0, and every product and sum is exact (the
 // limits keep them in 64 bits) but where "modulo" is said. F is the fraction, S the scale; O, D, T, V, w0, w1 are the

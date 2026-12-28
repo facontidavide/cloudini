@@ -2929,8 +2929,8 @@ TEST(V6, SpinSectionWithMalformedRingsThrows) {
   expect_throws(flags + 4, {0x80, 0x20});  // a residual of 2047: a ring beyond 1023
 }
 
-// The rows come from the rings in all the chunks with the model, or in none: here the second chunk has the same rings in
-// a column section instead.
+// The rows come from the rings in all the chunks with the model, or in none: here the second chunk has the same rings
+// in a column section instead.
 TEST(V6, SpinSectionsWithAndWithoutRingsThrow) {
   std::mt19937 rng(103);
   const auto points = firedScan(2048, ringsUp(32), 0, rng);  // two chunks
@@ -2947,7 +2947,7 @@ TEST(V6, SpinSectionsWithAndWithoutRingsThrow) {
   view.trim_front(sizeof(uint32_t));
   ASSERT_EQ(view.data()[0], 2);
   view.trim_front(2);
-  detail::readUVarint(view);  // the lag
+  detail::readUVarint(view);                                                         // the lag
   view.trim_front(1 + (view.data()[0] != 0 ? detail::kPointsPerChunk / 8 : 0) + 1);  // the mask, the linked field
   const size_t flags = at();
   ASSERT_EQ(encoded[flags] & 5, 4);
