@@ -585,7 +585,7 @@ struct V6SpinInput {
 // for the distances, `in_steps` is another model of the cloud, whose distances count the range steps of the sensor;
 // empty when it finds no such steps. When more than half of the points are off the first model by more than a
 // quantization step, `other_frame` is one with another axis or centre, or with a motion, and `other_in_steps` the same
-// with range steps; else both are empty.
+// with range steps; else both are empty. When the points are much nearer to that one, `model` and `in_steps` are empty.
 bool FitV6SpinModel(
     const V6SpinInput& input, V6SpinModel& model, V6SpinModel* in_steps = nullptr, V6SpinModel* other_frame = nullptr,
     V6SpinModel* other_in_steps = nullptr);

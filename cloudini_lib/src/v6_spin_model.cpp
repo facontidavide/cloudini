@@ -236,6 +236,8 @@ int chooseScale(
 constexpr size_t kMinRowPoints = 8;
 constexpr int kStepRounds = 5;
 constexpr int kTrims = 5;          // of the points far from a model with a motion
+// A model in another frame leaves out the one in the frame of the cloud when the median point is this much nearer to it.
+constexpr double kOtherFrameOnly = 0.5;
 constexpr size_t kRefitRows = 32;  // whose points give the azimuths of the next clouds
 
 // Of the azimuths, in (1, 2). Error left on the Ouster scans: lowest with 1.7 to 1.85.
@@ -740,8 +742,9 @@ double centreHeight(const std::vector<Line>& lines) {
 
 // The frame in which some points of a cloud, with the coordinates of the cloud, are nearest to a model. `columns` and
 // `lines` are those of the model in the frame of the cloud, when it has one. A centre that explains the points is
-// enough; else there is also a motion, from the start that ends nearest to the points.
-bool fitFrame(
+// enough; else there is also a motion, from the start that ends nearest to the points. Returns their median distance to
+// that model, in quantization steps; infinity when there is none.
+double fitFrame(
     const std::vector<Point>& points, const std::vector<uint32_t>& row, const std::vector<Rotation>& columns,
     const std::vector<Line>& lines, bool has_model, const V6SpinInput& input, Frame& frame) {
   double best = std::numeric_limits<double>::infinity();
@@ -779,7 +782,7 @@ bool fitFrame(
     best = solveFrame(turned, row, steps, turned_lines, /*free_rows=*/true, Frame::kCentre, found);
     frame = found;
     if (best <= 1.0) {
-      return true;
+      return best;
     }
     if (std::isfinite(best)) {
       const double moving = solveFrame(turned, row, steps, turned_lines, /*free_rows=*/true, Frame::kSize, found);
@@ -788,7 +791,7 @@ bool fitFrame(
         frame = found;
       }
       if (best <= 1.0) {
-        return true;
+        return best;
       }
     }
   }
@@ -808,7 +811,7 @@ bool fitFrame(
       frame = moving;
     }
   }
-  return std::isfinite(best);
+  return best;
 }
 
 }  // namespace
@@ -1064,8 +1067,7 @@ bool FitV6SpinModel(
   // Some points for the search of another frame, when most are off this model.
   std::vector<Point> sample;
   std::vector<uint32_t> sample_row;
-  std::vector<Rotation> still_columns;
-  std::vector<Line> still_lines;
+  std::vector<double> sample_distances;  // to the lines of this model
   if (other_frame && input.distance.empty()) {
     size_t far = 0, off = 0;
     const size_t rows_step = (height + kMotionRows - 1) / kMotionRows;
@@ -1075,7 +1077,8 @@ bool FitV6SpinModel(
         if (points[i].column % columns_step == 0) {
           const bool is_far = lines[r].fitted && points[i].azimuth_weight > 0.0;
           far += is_far;
-          off += is_far && distance_to_line(points[i], lines[r]) > 1.0;
+          sample_distances.push_back(distance_to_line(points[i], lines[r]));
+          off += is_far && sample_distances.back() > 1.0;
           sample.push_back(points[i]);
           sample_row.push_back(static_cast<uint32_t>(r));
         }
@@ -1083,9 +1086,15 @@ bool FitV6SpinModel(
     }
     if (fitted && 2 * off <= far) {
       sample.clear();
-    } else {
-      still_columns = columns;
-      still_lines = lines;
+    }
+  }
+  Frame other;
+  bool much_better = false;  // than the frame of the cloud
+  if (!sample.empty()) {
+    const double distance = fitFrame(sample, sample_row, columns, lines, fitted, input, other);
+    much_better = distance < kOtherFrameOnly * median(sample_distances);
+    if (!std::isfinite(distance)) {
+      sample.clear();
     }
   }
   // 4. the same with the distances as numbers of range steps
@@ -1133,12 +1142,13 @@ bool FitV6SpinModel(
       }
     }
   };
-  if (fitted && in_steps && input.distance.empty()) {
+  if (fitted && in_steps && input.distance.empty() && !much_better) {
     fit_steps(*in_steps);
   }
-  if (sample.empty() || !fitFrame(sample, sample_row, still_columns, still_lines, fitted, input, frame)) {
+  if (sample.empty()) {
     return fitted;
   }
+  frame = other;
 
   // 5. the same for the points as the sensor saw them. Then the points far from the lines are other ones than before,
   // such as returns from two surfaces: they are left out.
@@ -1180,8 +1190,13 @@ bool FitV6SpinModel(
     }
     points.resize(kept);
   }
-  if (fit_rounds(3, false, [](size_t) {}) && to_fixed_point(false, *other_frame) && other_in_steps) {
-    fit_steps(*other_in_steps);
+  if (fit_rounds(3, false, [](size_t) {}) && to_fixed_point(false, *other_frame)) {
+    if (much_better) {
+      model = {};
+    }
+    if (other_in_steps) {
+      fit_steps(*other_in_steps);
+    }
   }
   return fitted;
 }
