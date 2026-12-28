@@ -2908,6 +2908,7 @@ class V6CloudEncoder {
     double best_cost = std::numeric_limits<double>::infinity();
     V6SpinModel best_model;
     V6SpinStorage best_storage;
+    constexpr double kNotCoded = 0x1p40;  // more than any size: the variant that codes the most probes wins
     const auto consider = [&](V6SpinModel model, V6SpinStorage storage) {
       if (storage.columns.kind != V6SpinColumns::CosSin) {
         setV6SpinColumns(storage.columns, model);
@@ -2922,6 +2923,8 @@ class V6CloudEncoder {
         spin.field.swap(probe.field);
         if (trySpinCorrections(probe.points, probe.chunk, probe.first, model, candidate.field)) {
           cost += probe.scale * static_cast<double>(compressedSize(spin.stream(1)) + compressedSize(spin.stream(2)));
+        } else {
+          cost += kNotCoded;
         }
         spin.field.swap(probe.field);
       }
