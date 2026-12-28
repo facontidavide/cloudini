@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <span>
 #include <utility>
 #include <vector>
@@ -137,7 +138,7 @@ struct V6SpinModel {
   bool has_motion = false;          // `motion` is stored, also when all its values are 0
   V6SpinMotion motion;
   std::vector<V6SpinMotionColumn> motion_columns;  // empty without a motion, see setV6SpinMotion
-  std::vector<V6SpinMotionBack> motion_back;       // likewise, encoder only
+  std::vector<V6SpinMotionBack> motion_back;       // likewise, encoder only, see setV6SpinMotionBack
   std::vector<int32_t> places;                     // of the rings, see V6RingGrid
   int32_t back_step = 0;                           // likewise
   int fraction = kSpinMaxFraction;                 // F
@@ -163,9 +164,10 @@ struct V6SpinModel {
   }
 };
 
-// Fills the motion_columns of a model from its motion and its azimuths: after each change of them. And its motion_back,
-// but not for the decoder, which has no use for them.
-void setV6SpinMotion(V6SpinModel& model, bool with_back = true);
+// Fills the motion_columns of a model from its motion and its azimuths: after each change of them.
+void setV6SpinMotion(V6SpinModel& model);
+// Fills its motion_back, for the encoder: after each change of the motion.
+void setV6SpinMotionBack(V6SpinModel& model);
 
 // The origin with the 30 - S fractional bits of d * D', plus the half that makes the shift to M round.
 CLOUDINI_FORCE_INLINE int64_t v6SpinRoundedOrigin(int64_t origin, int fraction, int scale) {
@@ -232,6 +234,9 @@ struct V6RingGrid {
   const int32_t* slots() const {
     return places.empty() ? row.data() : slot.data();
   }
+
+  // Makes `values`, one of the vectors here, fit for n points, with 0 in the 4 values after them.
+  static void resize(std::vector<int32_t>& values, size_t n);
 
   void setPlaces(const std::vector<int32_t>& places_of_rings, int32_t step);
 
@@ -556,9 +561,9 @@ V6CosSin v6CosSin(uint32_t angle);
 // The columns of `model` (its width is the size of `cos`) from a table that is not CosSin, and its motion_columns.
 void setV6SpinColumns(const V6SpinColumnTable& table, V6SpinModel& model);
 
-// The table with a constant step nearest to the columns of a model, with the residuals in units of 2^shift when
-// `shift` >= 0.
-V6SpinColumnTable stepV6SpinColumns(const V6SpinModel& model, int shift);
+// The tables with a constant step nearest to the columns of a model, one for each of `shifts`: with the residuals in
+// units of 2^shift when that is >= 0.
+std::vector<V6SpinColumnTable> stepV6SpinColumns(const V6SpinModel& model, std::initializer_list<int> shifts);
 
 // The parameters of the rows rounded to multiples of 2^shift: they stay within the limits.
 void roundV6SpinRows(V6SpinModel& model, int origin_shift, int direction_shift);
@@ -588,7 +593,8 @@ bool FitV6SpinModel(
 // The azimuths of the columns, and the motion if it has one, of another cloud of the same sensor, of any width, for the
 // rows of `model`: a sensor that does not lock its rotation, or that moves, has others in every cloud. Much faster than
 // a fit. False when the cloud has no usable points; the model is then not usable either. `grid` tells where the points
-// are when they are not stored row by row. The x, y, z of `input` are those of the model, see v6SpinCoordinate.
+// are when they are not stored row by row. The x, y, z of `input` are those of the model, see v6SpinCoordinate. The
+// motion_columns are left to setV6SpinColumns, which the caller needs for the azimuths as they are stored.
 bool RefitV6SpinColumns(const V6SpinInput& input, V6SpinModel& model, const V6RingGrid* grid = nullptr);
 
 }  // namespace Cloudini::detail

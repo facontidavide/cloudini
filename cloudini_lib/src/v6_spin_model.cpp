@@ -23,6 +23,7 @@
 #include <limits>
 #include <numbers>
 #include <numeric>
+#include <utility>
 
 namespace Cloudini::detail {
 namespace {
@@ -795,18 +796,32 @@ bool fitFrame(
 
 }  // namespace
 
-void setV6SpinMotion(V6SpinModel& model, bool with_back) {
-  const size_t width = model.has_motion ? model.cos.size() : 0;
-  model.motion_columns.resize(width);
-  model.motion_back.resize(with_back ? width : 0);
-  for (size_t column = 0; column < width; ++column) {
-    const int64_t t = v6SpinTime(column, width), c = model.cos[column], s = model.sin[column];
-    const auto& centre = model.centre;
+namespace {
+
+// The motion at the time of a column: the rotation, scaled by 2^30, and the centre, scaled by 2^12.
+struct MotionAt {
+  int64_t a, b;
+  std::array<int64_t, 3> centre;
+
+  MotionAt(const V6SpinModel& model, size_t column, size_t width) {
+    const int64_t t = v6SpinTime(column, width);
     const auto& speed = model.motion.speed;
     const auto& tilt = model.motion.tilt;
-    const int64_t a = tilt[0] + ((t * tilt[2]) >> 20), b = tilt[1] + ((t * tilt[3]) >> 20);
-    const std::array<int64_t, 3> moved = {
-        centre[0] + ((t * speed[0]) >> 20), centre[1] + ((t * speed[1]) >> 20), centre[2] + ((t * speed[2]) >> 20)};
+    a = tilt[0] + ((t * tilt[2]) >> 20), b = tilt[1] + ((t * tilt[3]) >> 20);
+    for (size_t axis = 0; axis < 3; ++axis) {
+      centre[axis] = model.centre[axis] + ((t * speed[axis]) >> 20);
+    }
+  }
+};
+
+}  // namespace
+
+void setV6SpinMotion(V6SpinModel& model) {
+  const size_t width = model.has_motion ? model.cos.size() : 0;
+  model.motion_columns.resize(width);
+  for (size_t column = 0; column < width; ++column) {
+    const MotionAt motion(model, column, width);
+    const int64_t a = motion.a, b = motion.b, c = model.cos[column], s = model.sin[column];
     V6SpinMotionColumn& m = model.motion_columns[column];
     // (a, b, 0) x (x, y, z) = (b z, -a z, a y - b x), with x and y before the rotation Rz in the last one
     m.x_of_z = static_cast<int32_t>(b >> 6);
@@ -814,16 +829,22 @@ void setV6SpinMotion(V6SpinModel& model, bool with_back) {
     m.z_of_x = static_cast<int32_t>((a * s - b * c) >> 30);
     m.z_of_y = static_cast<int32_t>((a * c + b * s) >> 30);
     for (size_t axis = 0; axis < 3; ++axis) {
-      m.shift[axis] = v6SpinShiftXY(moved[axis], model.fraction);
+      m.shift[axis] = v6SpinShiftXY(motion.centre[axis], model.fraction);
     }
-    if (with_back) {
-      V6SpinMotionBack& back = model.motion_back[column];
-      for (size_t axis = 0; axis < 3; ++axis) {
-        back.shift[axis] = static_cast<float>(moved[axis]) * 0x1p-12f;
-      }
-      back.a = static_cast<float>(a) * 0x1p-30f;
-      back.b = static_cast<float>(b) * 0x1p-30f;
+  }
+}
+
+void setV6SpinMotionBack(V6SpinModel& model) {
+  const size_t width = model.has_motion ? model.cos.size() : 0;
+  model.motion_back.resize(width);
+  for (size_t column = 0; column < width; ++column) {
+    const MotionAt motion(model, column, width);
+    V6SpinMotionBack& back = model.motion_back[column];
+    for (size_t axis = 0; axis < 3; ++axis) {
+      back.shift[axis] = static_cast<float>(motion.centre[axis]) * 0x1p-12f;
     }
+    back.a = static_cast<float>(motion.a) * 0x1p-30f;
+    back.b = static_cast<float>(motion.b) * 0x1p-30f;
   }
 }
 
@@ -993,6 +1014,7 @@ bool FitV6SpinModel(
       return false;
     }
     setV6SpinMotion(model);
+    setV6SpinMotionBack(model);
     return true;
   };
   fitted = fitted && to_fixed_point(!input.distance.empty(), model);
@@ -1170,10 +1192,15 @@ void V6RingGrid::setPlaces(const std::vector<int32_t>& places_of_rings, int32_t 
   }
 }
 
+void V6RingGrid::resize(std::vector<int32_t>& values, size_t n) {
+  values.resize(n + 4);
+  std::fill_n(values.begin() + static_cast<std::ptrdiff_t>(n), 4, 0);
+}
+
 std::pair<int32_t, int32_t> V6RingGrid::findColumns(size_t n, int32_t first) {
-  column.assign(n + 4, 0);
+  resize(column, n);
   if (!places.empty()) {
-    slot.assign(n + 4, 0);
+    resize(slot, n);
     for (size_t i = 0; i < n; ++i) {
       slot[i] = places[static_cast<size_t>(row[i])];
     }
@@ -1408,8 +1435,24 @@ bool RefitV6SpinColumns(const V6SpinInput& input, V6SpinModel& model, const V6Ri
     // First the motion of this cloud, from some of its points: with that of the last one the azimuths are nearly right.
     model.cos.resize(width);
     model.sin.resize(width);
-    setV6SpinMotion(model);
-    if (!fit_columns()) {
+    setV6SpinMotionBack(model);
+    // solveFrame uses only some of the columns: when all these have points, the others are not needed.
+    const size_t columns_step = (width + kMotionColumns - 1) / kMotionColumns;
+    std::vector<uint8_t> sampled(width, 0);
+    for (size_t c = 0; c < width; c += columns_step) {
+      sampled[c] = 1;
+    }
+    visit_points([&](const uint8_t* ptr, size_t r, size_t c) {
+      if (sampled[c]) {
+        add_point(ptr, rows[r], c);
+      }
+    });
+    bool all_known = true;
+    for (size_t c = 0; c < width; c += columns_step) {
+      columns[c] = {static_cast<double>(sum_c[c]), static_cast<double>(sum_s[c])};
+      all_known &= normalize(columns[c]);
+    }
+    if (!all_known && !fit_columns()) {
       return false;
     }
     std::vector<Line> lines(input.height);
@@ -1436,11 +1479,10 @@ bool RefitV6SpinColumns(const V6SpinInput& input, V6SpinModel& model, const V6Ri
     for (size_t k = 0; k < model.motion.tilt.size(); ++k) {
       frame.value[Frame::kCentre + model.motion.speed.size() + k] = static_cast<double>(model.motion.tilt[k]) * 0x1p-30;
     }
-    const size_t columns_step = (width + kMotionColumns - 1) / kMotionColumns;
     std::vector<Point> points;
     std::vector<uint32_t> point_row;
     visit_points([&](const uint8_t* ptr, size_t r, size_t c) {
-      if (c % columns_step != 0 || (r / rows_step) % ((kRefitRows + kMotionRows - 1) / kMotionRows) != 0) {
+      if (!sampled[c] || (r / rows_step) % ((kRefitRows + kMotionRows - 1) / kMotionRows) != 0) {
         return;
       }
       std::array<double, 3> v;
@@ -1457,13 +1499,12 @@ bool RefitV6SpinColumns(const V6SpinInput& input, V6SpinModel& model, const V6Ri
         !setFrame(frame, model)) {
       return false;
     }
-    setV6SpinMotion(model);
+    setV6SpinMotionBack(model);
   }
   if (!fit_columns()) {
     return false;
   }
   storeColumns(columns, model);
-  setV6SpinMotion(model);
   return true;
 }
 
@@ -1491,7 +1532,7 @@ void setV6SpinColumns(const V6SpinColumnTable& table, V6SpinModel& model) {
   setV6SpinMotion(model);
 }
 
-V6SpinColumnTable stepV6SpinColumns(const V6SpinModel& model, int shift) {
+std::vector<V6SpinColumnTable> stepV6SpinColumns(const V6SpinModel& model, std::initializer_list<int> shifts) {
   const size_t width = model.cos.size();
   std::vector<double> turns(width);  // continuous
   std::vector<double> scratch(width);
@@ -1509,14 +1550,10 @@ V6SpinColumnTable stepV6SpinColumns(const V6SpinModel& model, int shift) {
   // A line through the columns near the median one: a few may have their azimuth from few points.
   double start = 0.0;
   for (int round = 0; round < 5; ++round) {
-    const auto offsets = [&] {
-      for (size_t c = 0; c < width; ++c) {
-        scratch[c] = turns[c] - step * static_cast<double>(c);
-      }
-    };
-    offsets();
+    for (size_t c = 0; c < width; ++c) {
+      scratch[c] = turns[c] - step * static_cast<double>(c);
+    }
     const double middle = median(scratch);
-    offsets();
     for (double& value : scratch) {
       value = std::fabs(value - middle);
     }
@@ -1536,23 +1573,29 @@ V6SpinColumnTable stepV6SpinColumns(const V6SpinModel& model, int shift) {
         cc += dc * dc, ct += dc * (turns[c] - mean_t);
       }
     }
-    step = cc > 0.0 ? ct / cc : step;
+    const double before = std::exchange(step, cc > 0.0 ? ct / cc : step);
     start = mean_t - step * mean_c;
-  }
-  V6SpinColumnTable table;
-  table.kind = shift < 0 ? V6SpinColumns::Step : V6SpinColumns::StepResiduals;
-  table.start = std::llrint(start * 0x1p32);
-  table.step = std::llrint(step * 0x1p40);
-  if (shift >= 0) {
-    table.shift = shift;
-    table.residuals.resize(width);
-    for (size_t c = 0; c < width; ++c) {
-      const double base = static_cast<double>(table.start) +
-                          std::floor(static_cast<double>(table.step) * static_cast<double>(c) * 0x1p-8);
-      table.residuals[c] = std::llrint(std::ldexp(turns[c] * 0x1p32 - base, -shift));
+    if (step == before) {
+      break;  // the next rounds would do the same
     }
   }
-  return table;
+  std::vector<V6SpinColumnTable> tables;
+  for (const int shift : shifts) {
+    V6SpinColumnTable& table = tables.emplace_back();
+    table.kind = shift < 0 ? V6SpinColumns::Step : V6SpinColumns::StepResiduals;
+    table.start = std::llrint(start * 0x1p32);
+    table.step = std::llrint(step * 0x1p40);
+    if (shift >= 0) {
+      table.shift = shift;
+      table.residuals.resize(width);
+      for (size_t c = 0; c < width; ++c) {
+        const double base = static_cast<double>(table.start) +
+                            std::floor(static_cast<double>(table.step) * static_cast<double>(c) * 0x1p-8);
+        table.residuals[c] = std::llrint(std::ldexp(turns[c] * 0x1p32 - base, -shift));
+      }
+    }
+  }
+  return tables;
 }
 
 void roundV6SpinRows(V6SpinModel& model, int origin_shift, int direction_shift) {

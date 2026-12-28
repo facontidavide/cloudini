@@ -2427,17 +2427,17 @@ class V6CloudEncoder {
       return organized;
     }
     V6RingGrid& grid = state_.scratch->grid;
-    const auto read_rings = [&](size_t n) {
-      grid.row.assign(n + 4, 0);
-      return readV7Column(info_.fields[ring_field_], cloud, info_.point_step, n, grid.row.data());
+    const auto read_rings = [&](size_t n, int32_t* out) {
+      return readV7Column(info_.fields[ring_field_], cloud, info_.point_step, n, out);
     };
-    const size_t prefix = std::min<size_t>(points_count_, 1024);  // tells the clouds that are stored row by row
-    if (!read_rings(prefix)) {
+    std::array<int32_t, 1024> start{};
+    const size_t prefix = std::min(points_count_, start.size());  // tells the clouds that are stored row by row
+    if (!read_rings(prefix, start.data())) {
       return organized;
     }
     size_t repeated = 0;
     for (size_t i = 1; i < prefix; ++i) {
-      repeated += grid.row[i] == grid.row[i - 1];
+      repeated += start[i] == start[i - 1];
     }
     if (2 * repeated > prefix) {
       return organized;
@@ -2451,7 +2451,8 @@ class V6CloudEncoder {
       }
       state_.spin.stale = true;
     }
-    if (!read_rings(points_count_)) {
+    V6RingGrid::resize(grid.row, points_count_);
+    if (!read_rings(points_count_, grid.row.data())) {
       return organized;
     }
     const uint32_t highest = highestRing(grid.row);
@@ -2528,7 +2529,7 @@ class V6CloudEncoder {
       before = state_.spin;
     }
     V6SpinStorage& storage = state_.spin.chosen.storage;
-    storage.columns = stepV6SpinColumns(model, kRefitColumnsShift);
+    storage.columns = std::move(stepV6SpinColumns(model, {kRefitColumnsShift}).front());
     setV6SpinColumns(storage.columns, model);
     state_.spin.chosen.parameters = serializeV6SpinModel(model, storage);
     state_.spin.chosen.model = std::move(model);
@@ -2843,8 +2844,8 @@ class V6CloudEncoder {
       }
     };
     consider(candidate.model, {});
-    for (const int shift : {-1, 14, 12}) {  // residuals of 24 and 6 microradians
-      consider(candidate.model, {stepV6SpinColumns(candidate.model, shift), 0, 0});
+    for (V6SpinColumnTable& table : stepV6SpinColumns(candidate.model, {-1, 14, 12})) {  // of 24 and 6 microradians
+      consider(candidate.model, {std::move(table), 0, 0});
     }
     // From a distance of 100 m a direction off by 2^-20 is off by 0.1 mm, and by 2^-24 by 6 um.
     const V6SpinColumnTable columns = best_storage.columns;
@@ -3920,17 +3921,16 @@ bool decodeV6GeometryBlocks(
   return true;
 }
 
-// readVarintColumn into the column of the thread, for a stream that may be stored as byte planes. Null when it fails.
-int32_t* readV7Stream(ConstBufferView input, size_t count, bool planes, const uint8_t*& stream_end) {
-  int32_t* const column = threadVarintColumn(count + 4);
+// readVarintColumn, for a stream that may be stored as byte planes.
+bool readV7Stream(ConstBufferView input, size_t count, bool planes, int32_t* column, const uint8_t*& stream_end) {
   if (!planes) {
-    return readVarintColumn(input, count, column, stream_end) ? column : nullptr;
+    return readVarintColumn(input, count, column, stream_end);
   }
   if (!readVarintPlanes(input, count, column, stream_end)) {
-    return nullptr;
+    return false;
   }
   std::memset(column + count, 0, 4 * sizeof(int32_t));
-  return column;
+  return true;
 }
 
 // A float column with the Previous predictor, after its mode byte: its stream unpacked into a column, then
@@ -4093,7 +4093,7 @@ V6SpinModel decodeV6SpinModel(ConstBufferView& input, const EncodingInfo& info, 
     for (int64_t& value : model.motion.tilt) {
       value = read(0, kSpinMaxTilt);
     }
-    setV6SpinMotion(model, /*with_back=*/false);
+    setV6SpinMotion(model);
   }
   if (has_places) {
     std::vector<bool> used(height, false);
@@ -4419,20 +4419,18 @@ bool decodeV6SpinBlocks(
 }
 #endif
 
-// `count` residuals at the start of `input`, which is advanced. In a buffer of the thread, with room for 4 values more.
-int32_t* readV7Residuals(ConstBufferView& input, size_t count, bool planes) {
+// `count` residuals at the start of `input`, which is advanced, and 4 zeros.
+void readV7Residuals(ConstBufferView& input, size_t count, bool planes, int32_t* out) {
 #if defined(CLOUDINI_SSE41)
   if (g_block_decoders) {
     const uint8_t* stream_end = nullptr;
-    if (int32_t* const residual = readV7Stream(input, count, planes, stream_end)) {
+    if (readV7Stream(input, count, planes, out, stream_end)) {
       input.trim_front(static_cast<size_t>(stream_end - input.data()));
-      return residual;
+      return;
     }
   }
 #endif
-  thread_local std::vector<int32_t> column;
   thread_local std::vector<uint8_t> joined;
-  column.assign(count + 4, 0);
   ConstBufferView stream = input;
   if (planes) {
     joinVarintPlanes(input, count, joined);
@@ -4444,12 +4442,12 @@ int32_t* readV7Residuals(ConstBufferView& input, size_t count, bool planes) {
     if (!v6ReadResidual<true>(ptr, stream.data() + stream.size(), wide)) {
       throw std::runtime_error("V7: NaN marker in a column section");
     }
-    column[i] = static_cast<int32_t>(static_cast<uint32_t>(static_cast<uint64_t>(wide)));
+    out[i] = static_cast<int32_t>(static_cast<uint32_t>(static_cast<uint64_t>(wide)));
   }
+  std::fill_n(out + count, 4, 0);
   if (!planes) {
     input.trim_front(static_cast<size_t>(ptr - input.data()));
   }
-  return column.data();
 }
 
 #if defined(CLOUDINI_SSE41)
@@ -4551,21 +4549,22 @@ void decodeV7Predictor(std::span<const uint8_t> valid_bits, size_t lag, size_t n
 }
 
 // The values of n points, coded as in a column section, at the start of `input`, which is advanced. `valid_bits` tells
-// the points with a residual, empty for all. Returned in `spread`, or without `valid_bits` in a buffer of the thread
-// that the next call uses again; with room for 4 values more.
-int32_t* decodeV7Values(
+// the points with a residual, empty for all. `values` has room for 4 values more, which become 0.
+void decodeV7Values(
     ConstBufferView& input, V6Predictor predictor, size_t lag, bool planes, std::span<const uint8_t> valid_bits,
-    size_t n, ScratchArray<int32_t>& spread) {
-  int32_t* values = readV7Residuals(input, valid_bits.empty() ? n : countV6ValidPoints(valid_bits, n), planes);
-  if (!valid_bits.empty()) {
-    spreadV7Residuals(values, valid_bits, n, spread.ensure(n + 4));
-    values = spread.data();
+    size_t n, int32_t* values) {
+  if (valid_bits.empty()) {
+    readV7Residuals(input, n, planes, values);
+  } else {
+    thread_local ScratchArray<int32_t> residuals;
+    const size_t count = countV6ValidPoints(valid_bits, n);
+    readV7Residuals(input, count, planes, residuals.ensure(count + 4));
+    spreadV7Residuals(residuals.data(), valid_bits, n, values);
     std::fill_n(values + n, 4, 0);
   }
   withV6Predictor(predictor, [&](auto predictor_tag) {
     decodeV7Predictor<decltype(predictor_tag)::value>(valid_bits, lag, n, values);
   });
-  return values;
 }
 
 // The rings of a spin section, which the caller stores in their field: the rows of `grid`. Returns the index of the
@@ -4583,11 +4582,8 @@ std::pair<size_t, int32_t> decodeRings(
   if (first_column >= uint64_t{info.width} * info.height) {
     throw std::runtime_error("V7: malformed rings in a lidar model section");
   }
-  ScratchArray<int32_t> unused;  // all the points have a ring
-  const int32_t* const rings =
-      decodeV7Values(input, static_cast<V6Predictor>(predictor), lag, /*planes=*/false, {}, n, unused);
-  grid.row.assign(rings, rings + n);
-  grid.row.resize(n + 4, 0);
+  V6RingGrid::resize(grid.row, n);
+  decodeV7Values(input, static_cast<V6Predictor>(predictor), lag, /*planes=*/false, {}, n, grid.row.data());
   const uint32_t highest = highestRing(grid.row);
   if (highest >= V6RingGrid::kMaxRings) {
     throw std::runtime_error("V7: ring out of range in a lidar model section");
@@ -4705,9 +4701,10 @@ std::array<size_t, 2> decodeV6SpinSection(
   const float invalid_value = header.mask == V6MaskKind::NaN ? std::numeric_limits<float>::quiet_NaN() : 0.0f;
 
   // the distances of all the points, coded as a column section without the invalid points
-  thread_local ScratchArray<int32_t> spread;
-  const int32_t* const distance =
-      decodeV7Values(input, header.predictor, header.lag, (flags & kSpinPlanes) != 0, header.valid_bits, n, spread);
+  thread_local ScratchArray<int32_t> distances;
+  const int32_t* const distance = distances.ensure(n + 4);
+  decodeV7Values(
+      input, header.predictor, header.lag, (flags & kSpinPlanes) != 0, header.valid_bits, n, distances.data());
   if (input.data() != code) {
     throw std::runtime_error("V7: lidar model stream sizes do not match their content");
   }
@@ -4906,11 +4903,8 @@ void decodeV7Columns(
     const std::span<const uint8_t> valid_bits =
         (coding & kColumnValidOnly) ? header.valid_bits : std::span<const uint8_t>{};
     Column& column = columns[done];
-    const int32_t* const values =
-        decodeV7Values(input, predictor, header.lag, (coding & kColumnPlanes) != 0, valid_bits, n, column.values);
-    if (valid_bits.empty()) {
-      std::copy_n(values, n, column.values.ensure(n + 4));
-    }
+    decodeV7Values(
+        input, predictor, header.lag, (coding & kColumnPlanes) != 0, valid_bits, n, column.values.ensure(n + 4));
     column.field = index;
     column.valid_bits = valid_bits;
   }
